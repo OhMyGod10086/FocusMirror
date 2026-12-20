@@ -135,14 +135,33 @@ SSE 每 1 秒推一条，格式：
 
 ## Git 协作
 
+**核心规则：不要任何人直接改 `main` 分支。** 每人在自己的分支上写，写完发 Pull Request（PR），审查通过后合并。这样既不会互相覆盖，每一笔改动也有据可查。
+
 用 GitHub Desktop（图形界面，不用记命令）：
 
+**一、开工前**
 1. 每人克隆仓库到本地（**不要放在 OneDrive 同步目录里**，会和 Git 打架）
 2. 开工先点 **Fetch / Pull** 拉最新代码
-3. 改完自己的部分，左侧写一句说明（如"小王：完成眨眼 EAR 检测"），点 **Commit**，再点 **Push**
-4. 卡住在群里说，别两个人改同一个文件
+3. 点顶部 **Current Branch** 下拉 → **New Branch** → 起名（如 `c-frontend`）→ **Create Branch**
+4. 建完后确认顶部显示的是**自己的分支名**，不是 `main`
 
-Commit 说明写清楚"谁做了什么"，这是个人贡献的客观证据。
+**二、写完代码**
+5. 左侧写一句说明（如"小王：完成眨眼 EAR 检测"），点 **Commit**
+6. 确认按钮写的是 **Commit to 自己的分支名**，不是 `main`
+7. 点 **Push origin**，把分支推到网上
+
+**三、申请合并**
+8. 打开 GitHub 网页 → 仓库 → **Pull requests** → **New pull request**
+9. `base` 选 `main`，`compare` 选自己的分支，点 **Create pull request**
+10. 审查通过后合并；合并完删掉自己的分支，再 **Pull** 一下拿最新代码
+
+**分支命名约定**：`姓名缩写-功能`，如 `a-algorithm`、`b-backend`、`c-frontend`、`d-doc`。分支只写自己负责的部分，别改别人的文件夹。
+
+**审查人**：由仓库管理员或指定成员审查 PR，收到通知后尽快处理，别让 PR 挂着。
+
+**main 分支保护**（管理员做一次）：GitHub 网页 → Settings → Branches → Add branch protection rule → 分支名填 `main` → 勾选 **Require a pull request before merging**。设好后谁都无法直接推 main，系统强制走 PR。
+
+Commit 说明写清楚"谁做了什么"，这是个人贡献的客观证据。卡住在群里说，别两个人改同一个文件。
 
 ## 注意事项
 
