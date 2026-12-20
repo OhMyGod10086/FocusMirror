@@ -157,7 +157,7 @@ SSE 每 1 秒推一条，格式：
 
 **分支命名约定**：`姓名缩写-功能`，如 `a-algorithm`、`b-backend`、`c-frontend`、`d-doc`。分支只写自己负责的部分，别改别人的文件夹。
 
-**审查人**：由仓库管理员或指定成员审查 PR，收到通知后尽快处理，别让 PR 挂着。
+**审查人（主审）**：仓库管理员 @OhMyGod10086（Abyss）负责审查所有 PR。收到通知后尽快处理，别让 PR 挂着；主审自己发的 PR 由其他成员帮忙看一眼。
 
 **main 分支保护**（管理员做一次）：GitHub 网页 → Settings → Branches → Add branch protection rule → 分支名填 `main` → 勾选 **Require a pull request before merging**。设好后谁都无法直接推 main，系统强制走 PR。
 
