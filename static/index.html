@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>FocusMirror 专注镜</title>
+  <script>
+    // 单独解析资源路径，保留页内 SVG 片段的原有含义。
+    (() => {
+      const assetRoot = location.protocol === "file:" || /\/static(?:\/|$)/.test(location.pathname) ? "./" : "/static/";
+      const style = document.createElement("link");
+      style.rel = "stylesheet";
+      style.href = assetRoot + "style.css";
+      document.head.append(style);
+      document.addEventListener("DOMContentLoaded", () => {
+        const script = document.createElement("script");
+        script.src = assetRoot + "app.js";
+        script.onerror = () => {
+          document.getElementById("environment-notice").textContent = "交互脚本未能加载，请确认 index.html、style.css、app.js 位于同一目录，或检查 Flask 的 static 路径。";
+        };
+        document.body.append(script);
+      }, { once: true });
+    })();
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23294036'/%3E%3Ccircle cx='20' cy='20' r='11' fill='none' stroke='%23cde0b4' stroke-width='3'/%3E%3C/svg%3E">
+</head>
+<body>
+  <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h17M8 15l4-5 4 3 5-7"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 5v15M3 4c4-1 6 0 9 2 3-2 5-3 9-2v14c-4-1-6 0-9 2-3-2-5-3-9-2Z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M5 19C0 8 11 2 21 3c1 10-5 18-14 15m-4 4L16 9"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3Zm13-1c3 2 3 6 0 8m3-11c5 4 5 10 0 14"/></symbol>
+  </defs></svg>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a id="brand-home" class="brand" href="./index.html" aria-label="专注镜首页"><span class="brand-mark"><span></span></span><span>FocusMirror<small>专 注 镜</small></span></a>
+      <div class="workspace-label">你的专注空间</div>
+      <nav aria-label="主导航">
+        <button class="nav-item active" data-view="focus" aria-current="page"><svg><use href="#i-grid"/></svg>专注工作台<span class="nav-dot"></span></button>
+        <button class="nav-item" data-view="history"><svg><use href="#i-chart"/></svg>历史与趋势</button>
+        <button class="nav-item" data-view="guide"><svg><use href="#i-book"/></svg>使用指南</button>
+      </nav>
+      <div class="sidebar-note"><svg><use href="#i-leaf"/></svg><p>把注意力<br>还给眼前的事。</p><small>一点点专注，也值得被看见。</small><div class="note-lines"></div></div>
+      <div class="sidebar-footer"><span class="local-dot"></span> 本地运行 · 保护隐私<small>FOCUSMIRROR / 01</small></div>
+    </aside>
+    <main>
+      <header class="topbar"><span id="today"></span><div class="environment"><span id="mode-badge" class="badge">演示模式 · 模拟数据</span><button id="switch-environment" class="text-button">连接真实后端 ↗</button></div></header>
+      <section id="view-focus" class="view">
+        <div class="page-heading"><div><div class="eyebrow">A LITTLE FOCUS, EVERY DAY</div><h1>留一点时间，专注当下<span>。</span></h1><p>不必时刻满分，只需慢慢回到自己的节奏。</p></div><button id="open-guide" class="button subtle"><svg><use href="#i-book"/></svg>开始前的小指南</button></div>
+        <div id="environment-notice" class="demo-notice"><span class="notice-dot"></span><span>当前为独立演示，画面示意、评分和历史均为模拟数据，不会启用摄像头。</span></div>
+        <div class="dashboard-grid">
+          <section class="card timer-card" aria-labelledby="timer-title">
+            <div class="card-heading"><h2 id="timer-title">这一刻，留给自己</h2><span id="session-status" class="pill">准备就绪</span></div>
+            <div class="timer-orbit"><svg class="timer-ring" viewBox="0 0 280 280" aria-hidden="true"><circle class="ring-track" cx="140" cy="140" r="124"/><circle id="ring-progress" class="ring-value" cx="140" cy="140" r="124"/></svg><div class="timer-center"><span class="eyebrow">FOCUS TIME</span><div id="timer" role="timer" aria-label="剩余专注时间">25:00</div><span id="timer-caption">准备好，就开始吧</span></div><span class="orbit-leaf">✦</span></div>
+            <div class="duration-label">今天想专注多久？</div><div id="duration-presets" class="duration-presets" role="group" aria-label="专注时长"><button data-minutes="25" class="selected" aria-pressed="true">25 <small>分钟</small></button><button data-minutes="45" aria-pressed="false">45 <small>分钟</small></button><button data-minutes="60" aria-pressed="false">60 <small>分钟</small></button></div>
+            <label class="custom-duration" for="custom-minutes">自定义时长<input id="custom-minutes" type="number" min="1" max="180" step="1" placeholder="1–180" inputmode="numeric"><span>分钟</span></label>
+            <button id="start-session" class="button primary start-button"><span class="play-icon">▶</span>开始专注<svg><use href="#i-arrow"/></svg></button><button id="stop-session" class="button stop-button" hidden>结束并查看报告</button>
+            <p class="timer-footnote">离座时自动暂停计时，回来后继续。</p>
+            <button id="reset-local-session" class="text-button" hidden>后端已重置？清除本地会话恢复状态</button>
+          </section>
+          <section class="card camera-card" aria-labelledby="camera-title"><div class="card-heading"><h2 id="camera-title"><svg><use href="#i-camera"/></svg>状态感知</h2><span id="connection-status" class="connection"><i></i>演示已就绪</span></div>
+            <div class="camera-stage" id="camera-stage"><img id="camera-stream" alt="后端摄像头实时画面" hidden>
+              <div id="camera-placeholder" class="camera-placeholder"><svg class="scene" viewBox="0 0 620 300" aria-hidden="true"><defs><pattern id="scene-grid" width="30" height="30" patternUnits="userSpaceOnUse"><path d="M30 0H0v30" fill="none" stroke="#c2cec1" stroke-width=".5"/></pattern></defs><rect width="620" height="300" fill="url(#scene-grid)" opacity=".4"/><circle cx="310" cy="132" r="103" fill="none" stroke="#aebfab" stroke-dasharray="3 9"/><circle cx="310" cy="132" r="76" fill="none" stroke="#c5d2be"/><path d="M266 149c-4-9-6-17-6-29 0-68 101-68 101 0 0 12-3 21-7 30" fill="#b3c3ad"/><path d="M276 137v25c0 34 68 34 68 0v-25" fill="#f1ede2"/><path d="M255 294v-67c0-45 110-45 110 0v67" fill="#8fa38d"/><path d="M288 186v14l22 19 22-19v-14" fill="#e7dfcf"/><path d="M256 251h109v43H256" fill="#7e957c"/><path d="M240 82v-16h20m100 0h20v16M240 166v16h20m100 0h20v-16" fill="none" stroke="#56745b" stroke-width="2"/><circle cx="285" cy="130" r="3" fill="#56745b"/><circle cx="335" cy="130" r="3" fill="#56745b"/><path d="M299 154q11 7 22 0" fill="none" stroke="#a89b86" stroke-width="2"/><path d="M194 294h232l-14-61H208Z" fill="#e7e7dc" stroke="#bac7b5"/><circle cx="310" cy="265" r="6" fill="#b3c3ad"/></svg><span class="scene-label">示意画面 · 非摄像头</span><div class="scene-caption"><span class="local-dot"></span><span id="scene-caption">为下一段专注，准备一个舒服的姿势</span></div></div>
+              <div id="camera-error" class="camera-error" hidden><strong>暂时无法显示画面</strong><p>请确认后端已运行，且摄像头未被其他程序占用。</p><button id="retry-camera" class="button subtle">重新连接</button></div><div id="state-overlay" class="state-overlay" hidden></div>
+            </div>
+            <div class="camera-settings"><div><svg><use href="#i-book"/></svg><div><label for="reading-mode">阅读模式</label><small>看纸书时，不进行低头提醒</small></div></div><input class="switch" type="checkbox" id="reading-mode" role="switch"></div>
+            <div class="camera-settings"><div><svg><use href="#i-volume"/></svg><div><label for="sound-enabled">温柔提示音</label><small>开始专注后启用，可随时关闭</small></div></div><input class="switch" type="checkbox" id="sound-enabled" role="switch" checked></div>
+            <div class="calibration-strip"><span><i id="calibration-dot"></i><span id="calibration-status">建议先完成个人校准</span></span><button id="open-calibration" class="text-button">开始校准 <span aria-hidden="true">↗</span></button></div>
+          </section>
+          <section class="card score-card"><div class="card-heading"><h2>此刻专注度</h2><svg><use href="#i-leaf"/></svg></div><div class="metric"><strong id="focus-score">—</strong><span>/ 100</span><span id="focus-label" class="pill">等待开始</span></div><div class="score-track"><span id="score-bar"></span></div><p>基于可见姿态的参考，不代表真实心理状态。</p></section>
+          <section class="card behavior-card"><div class="card-heading"><h2>这一段的小记录</h2><span class="muted">本次专注</span></div><div class="behavior-metrics"><div><strong id="blink-count">0</strong><span>眨眼次数</span></div><div><strong id="head-count">0</strong><span>低头事件</span></div><div><strong id="away-count">0</strong><span>离座事件</span></div></div><p id="gentle-message" role="status">调整呼吸，让专注自然发生。</p></section>
+        </div>
+        <div class="demo-controls" id="demo-controls"><span>演示控制台</span><p>手动触发状态，检查提醒与交互</p><div><button data-event="blink">模拟眨眼</button><button data-event="head_down">模拟低头</button><button data-event="away">模拟离座</button><button data-event="return">回到座位</button><button id="demo-finish">快进至结束</button></div></div>
+        <footer class="page-footer"><span>专注不是一直紧绷，而是一次次温柔地回来。</span><span>MADE FOR YOUR OWN PACE</span></footer>
+      </section>
+      <section id="view-history" class="view" hidden><div class="page-heading"><div><div class="eyebrow">SMALL STEPS, REAL PROGRESS</div><h1>每一次投入，都有回响<span>。</span></h1><p>回顾专注的轨迹，找到适合自己的节奏。</p></div><button id="refresh-history" class="button subtle">刷新记录</button></div><p id="history-source" class="demo-notice"></p><div class="history-summary"><section class="card"><span>累计会话</span><strong id="history-total">—</strong></section><section class="card"><span>平均专注度</span><strong id="history-average">—</strong></section><section class="card"><span>本页计划时长 / 分钟</span><strong id="history-minutes">—</strong></section></div><section class="card history-chart-card"><div class="card-heading"><h2>最近会话的专注趋势</h2><span class="muted">每一个点，都是一次认真投入</span></div><canvas id="history-chart" height="240" role="img" aria-label="最近会话平均专注度折线图，具体数值见下方历史表格"></canvas></section><section class="card history-table-card"><h2>专注记录</h2><div class="table-scroll"><table><thead><tr><th>开始时间</th><th>计划时长</th><th>平均专注度</th><th>状态</th><th>报告</th></tr></thead><tbody id="history-rows"></tbody></table></div><p id="history-empty" class="empty-state" hidden>还没有记录，完成第一次专注后再来看看吧。</p><p id="history-error" class="error-message" role="alert" hidden></p></section></section>
+      <section id="view-guide" class="view" hidden><div class="page-heading"><div><div class="eyebrow">A GENTLE START</div><h1>三步，进入你的专注时刻<span>。</span></h1><p>无需追求完美状态，让工具为你服务。</p></div></div><div class="guide-grid"><article class="card"><span class="step-number">01</span><h2>准备一个舒服的环境</h2><p>保持光线充足，让摄像头能看清面部与上半身。真实模式由后端读取摄像头，网页无需申请摄像头权限。</p></article><article class="card"><span class="step-number">02</span><h2>花一点时间，认识你</h2><p>按照校准引导，先自然睁眼，再轻轻闭眼。后端分别采样，生成适合你的眼部阈值。</p><button class="text-button" id="guide-calibrate">去校准 ↗</button></article><article class="card"><span class="step-number">03</span><h2>选一段时间，开始吧</h2><p>选择 1–180 分钟。看纸书时打开阅读模式，离座时计时自动暂停，结束后查看本次报告。</p><button class="text-button" data-view="focus">回到工作台 ↗</button></article></div><section class="card honesty-note"><svg><use href="#i-eye"/></svg><div><h2>镜头能看见姿态，无法读懂你的想法</h2><p>低头可能在做笔记，闭眼也可能在思考。专注度只提供参考，不用于医学判断、能力评估或监督他人。提醒频率可调优，分数无需追求满分。</p><p>演示模式不读取摄像头，仅将模拟记录保存在本浏览器。真实模式中的画面与数据由本地后端处理，实际存储方式以后端实现为准。</p></div></section></section>
+    </main>
+  </div>
+  <dialog id="calibration-dialog" class="modal calibration-modal" aria-labelledby="calibration-title"><button class="close-button" data-close="calibration-dialog" aria-label="关闭校准窗口">×</button><span class="eyebrow">PERSONAL CALIBRATION</span><h2 id="calibration-title">找到属于你的自然状态</h2><p id="calibration-description">先保持自然睁眼，面对摄像头。点击按钮后，后端将采集 30 帧。</p><div class="calibration-eye"><svg><use href="#i-eye"/></svg></div><div class="calibration-steps"><span id="phase-open" class="active">01 自然睁眼</span><span id="phase-close">02 轻轻闭眼</span></div><p id="calibration-feedback" role="status">演示模式仅模拟校准流程，不测量真实阈值。</p><button id="calibration-next" class="button primary">开始睁眼采样</button></dialog>
+  <dialog id="report-dialog" class="modal report-modal" aria-labelledby="report-title"><button class="close-button" data-close="report-dialog" aria-label="关闭报告窗口">×</button><div id="report-content"><span class="eyebrow">YOUR FOCUS REFLECTION</span><h2 id="report-title">这一段专注，值得被记录。</h2><p id="report-meta"></p><div class="report-metrics"><div><span>平均专注度</span><strong id="report-score">—</strong></div><div><span>眨眼事件</span><strong id="report-blinks">—</strong></div><div><span>低头事件</span><strong id="report-head">—</strong></div><div><span>离座事件</span><strong id="report-away">—</strong></div></div><h3>专注度变化</h3><canvas id="report-chart" height="230" role="img" aria-label="本次会话专注度变化，文字摘要见图表下方"></canvas><p id="report-chart-summary" class="muted"></p><p class="report-note">分数基于可见姿态，仅供自我回顾。每一次回到当下，都是一次进步。</p></div><div class="report-actions"><button id="export-image" class="button primary"><svg><use href="#i-download"/></svg>保存报告图片</button><button id="print-report" class="button subtle">打印 / 保存 PDF</button></div></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
