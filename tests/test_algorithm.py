@@ -3,21 +3,33 @@
 运行：python -m unittest tests/test_algorithm.py -v
 """
 
+import math
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import config
-from algorithm.detector import _ear, LEFT_EYE, RIGHT_EYE, FrameDetector
+from algorithm.detector import (
+    _ear,
+    _pose_visibility,
+    build_camera_matrix,
+    calibrate_threshold_from_samples,
+    LEFT_EYE,
+    RIGHT_EYE,
+    FrameDetector,
+)
 from algorithm.focus_score import FocusScorer
 
 
 class FakeLM:
-    def __init__(self, x, y):
-        self.x, self.y = x, y
+    def __init__(self, x, y, z=0.0, visibility=None):
+        self.x, self.y, self.z = x, y, z
+        if visibility is not None:
+            self.visibility = visibility
 
 
 def make_eye_landmarks(spread):
@@ -52,8 +64,9 @@ class TestEar(unittest.TestCase):
 class FakeLandmarker:
     """假 MediaPipe landmarker，喂给 FrameDetector 跑完整 process 流程。"""
 
-    def __init__(self, landmarks=None):
+    def __init__(self, landmarks=None, pose_landmarks=None):
         self._landmarks = landmarks
+        self._pose_landmarks = pose_landmarks
 
     def detect(self, image):
         class Res:
@@ -61,7 +74,8 @@ class FakeLandmarker:
 
         res = Res()
         res.face_landmarks = [self._landmarks] if self._landmarks is not None else []
-        res.pose_landmarks = [object()]  # 默认有人在座
+        # 默认 [object()] 没有 visibility 字段，走降级分支（有点即算在座）
+        res.pose_landmarks = self._pose_landmarks if self._pose_landmarks is not None else [object()]
         return res
 
 
@@ -131,6 +145,418 @@ class TestFocusScorer(unittest.TestCase):
         s = FocusScorer()
         s.add_event(None)
         self.assertEqual(len(s._events), 0)
+
+
+class FakeClock:
+    """可推进的单调时钟：替代 time.monotonic，让"秒"判定可确定性测试。"""
+
+    def __init__(self, start=0.0):
+        self.t = start
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, dt):
+        self.t += dt
+
+
+class TestTimeBasedJudgement(unittest.TestCase):
+    """P0-1 / P0-2：持续判定必须按真实秒数，不能按帧数写死。"""
+
+    def setUp(self):
+        import numpy as np
+
+        self.frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.open_lm = make_eye_landmarks(0.04)
+
+    def _tick(self, det, clock, seconds, fps=15):
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
+
+    def _tick_pose(self, det, clock, ratio, seconds, fps=15):
+        """按给定姿态 ratio 连续喂帧（低头判据已改为只认姿态通道）。"""
+        det.pose_det._pose_landmarks = make_pose_landmarks(ratio)
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
+
+    def test_head_down_relative_to_baseline_needs_full_two_seconds(self):
+        """低头 = 姿态 ratio 相对个人基线升高且过绝对下限，且要满 2 秒。"""
+        clock = FakeClock()
+        det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
+        # 前 30 帧正常坐姿：ratio=0.35，建立基线
+        warmup = self._tick_pose(det, clock, 0.35, config.PITCH_BASELINE_FRAMES / 15.0)
+        self.assertNotIn("head_down", warmup, "基线采样期不该触发")
+        # 低头：ratio 升到 0.80（相对基线 +0.45，且 >绝对下限 0.58）
+        first = self._tick_pose(det, clock, 0.80, 1.0)
+        self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
+        second = self._tick_pose(det, clock, 0.80, 1.2)
+        self.assertIn("head_down", second)
+
+    def test_big_pitch_swing_with_normal_pose_is_not_head_down(self):
+        """核心回归：pitch 大幅波动（实测正常坐姿 -21~-46°）但姿态正常，绝不触发低头。
+
+        用户实测一会话误记 43 次，那 43 条 value 全是 -21~-46° 的 pitch，
+        根因就是旧逻辑让无守门的 pitch 通道独立触发。现在 pitch 只显示不判低头。
+        """
+        clock = FakeClock()
+        det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
+        self._tick_pose(det, clock, 0.35, config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        for fake_pitch in (-21.0, -46.0, -33.0, -40.0):
+            with patch("algorithm.detector._head_pitch", return_value=fake_pitch):
+                events = self._tick_pose(det, clock, 0.35, 1.2)  # 姿态始终正常
+                self.assertNotIn("head_down", events,
+                                 f"pitch={fake_pitch} 大幅波动但姿态正常，不该触发低头")
+
+    def test_head_down_resets_when_looking_up(self):
+        clock = FakeClock()
+        det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
+        self._tick_pose(det, clock, 0.35, config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        self._tick_pose(det, clock, 0.80, 1.5)  # 低头 1.5 秒，未触发
+        self._tick_pose(det, clock, 0.35, 0.5)  # 抬头，计时清零
+        again = self._tick_pose(det, clock, 0.80, 1.0)
+        self.assertNotIn("head_down", again, "抬头后必须重新计时满 2 秒")
+
+    def test_low_visibility_away_only_after_duration(self):
+        """真离座场景：脸跟丢 + 躯干可见度低，持续 1.5 秒才判离座。"""
+        clock = FakeClock()
+        low = [FakeLM(0.5, 0.5, visibility=0.1) for _ in range(25)]
+        det = FrameDetector(
+            FakeLandmarker(), FakeLandmarker(pose_landmarks=low), clock=clock
+        )
+        self.assertNotIn("away", self._tick(det, clock, 1.0))
+        self.assertIn("away", self._tick(det, clock, 0.8))  # 累计 1.8 秒 > 1.5 秒
+
+    def test_face_present_with_low_pose_visibility_is_not_away(self):
+        """回归：脸可见时躯干可见度再低也不算离座。
+
+        真实误报场景：用户坐在摄像头前（脸稳定可见、blink 正常记录），
+        但身体前倾/手挡使姿态躯干 visibility 掉到 0.1，旧版每秒记一次离座。
+        """
+        clock = FakeClock()
+        low = [FakeLM(0.5, 0.5, visibility=0.1) for _ in range(25)]
+        det = FrameDetector(
+            FakeLandmarker(self.open_lm), FakeLandmarker(pose_landmarks=low), clock=clock
+        )
+        self.assertNotIn("away", self._tick(det, clock, 4.0), "脸可见一律算在座")
+
+    def test_away_hysteresis_no_repeat_on_jitter(self):
+        """回归：一次离座期间可见度在阈值附近抖动，不反复进出重复计数。"""
+        clock = FakeClock()
+        mk = lambda v: [FakeLM(0.5, 0.5, visibility=v) for _ in range(25)]
+        pose = FakeLandmarker(pose_landmarks=mk(0.1))
+        det = FrameDetector(FakeLandmarker(), pose, clock=clock)
+        self.assertIn("away", self._tick(det, clock, 1.6), "低可见度 1.6 秒应进入离座")
+        pose._pose_landmarks = mk(0.55)  # 抖动进滞后带 0.5~0.65
+        self.assertIn("away", self._tick(det, clock, 0.5), "滞后带内应保持离座")
+        pose._pose_landmarks = mk(0.95)  # 真回座
+        self.assertNotIn("away", self._tick(det, clock, 0.2), "可见度恢复应回座")
+        pose._pose_landmarks = mk(0.1)   # 再次离座需重新计时
+        self.assertNotIn("away", self._tick(det, clock, 1.0), "回座后再离座需重新计时")
+        self.assertIn("away", self._tick(det, clock, 0.8))
+
+    def test_high_visibility_never_away(self):
+        clock = FakeClock()
+        high = [FakeLM(0.5, 0.5, visibility=0.95) for _ in range(25)]
+        det = FrameDetector(
+            FakeLandmarker(self.open_lm), FakeLandmarker(pose_landmarks=high), clock=clock
+        )
+        self.assertNotIn("away", self._tick(det, clock, 4.0))
+
+    def test_pose_visibility_ignores_hidden_hands(self):
+        body = [FakeLM(0.5, 0.5, visibility=0.0) for _ in range(25)]
+        for i in (11, 12, 23, 24):
+            body[i] = FakeLM(0.5, 0.5, visibility=0.9)
+        self.assertAlmostEqual(_pose_visibility(body), 0.9)
+
+
+class TestBlinkDebounce(unittest.TestCase):
+    """P1-3：中值平滑 + 冷却，抖动不重复计数，快速眨眼仍能数到。"""
+
+    def setUp(self):
+        import numpy as np
+
+        self.frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.clock = FakeClock()
+        self.open_lm = make_eye_landmarks(0.04)
+        self.closed_lm = make_eye_landmarks(0.005)
+        self.face = FakeLandmarker(self.open_lm)
+        self.det = FrameDetector(self.face, FakeLandmarker(), clock=self.clock)
+
+    def _feed(self, landmarks, frames):
+        self.face._landmarks = landmarks
+        events = []
+        for _ in range(frames):
+            self.clock.advance(1.0 / 15)
+            events.append(self.det.process(self.frame)["event"])
+        return events
+
+    def _blink_once(self):
+        self._feed(self.open_lm, 2)
+        self._feed(self.closed_lm, 1)
+        return self._feed(self.open_lm, 1)[0]
+
+    def test_jitter_blink_is_counted_once(self):
+        self.assertEqual(self._blink_once(), "blink")
+        self.assertIsNone(self._blink_once(), "冷却期内的第二次抖动不该再记一次")
+
+    def test_real_blink_after_cooldown_is_counted(self):
+        self.assertEqual(self._blink_once(), "blink")
+        self.clock.advance(config.EAR_BLINK_COOLDOWN_SEC + 0.05)
+        self.assertEqual(self._blink_once(), "blink")
+
+    def test_reported_ear_is_median_smoothed(self):
+        self._feed(self.open_lm, 2)
+        self.face._landmarks = self.closed_lm
+        self.clock.advance(1.0 / 15)
+        result = self.det.process(self.frame)
+        raw_closed = (_ear(self.closed_lm, LEFT_EYE) + _ear(self.closed_lm, RIGHT_EYE)) / 2.0
+        # 窗口 [open, open, closed] 取中值应高于原始闭眼值：孤立尖峰被抹掉
+        self.assertGreater(result["ear"], raw_closed)
+
+
+class TestEar3DAndCalibration(unittest.TestCase):
+    """P1-4 / P2-5 / P2-6。"""
+
+    def test_face_3d_y_axis_matches_image_coordinates(self):
+        """回归：下巴 y 必须为正（图像 y 向下），否则 solvePnP 解出翻面姿态、低头永远不触发。
+
+        原版下巴 y=-63.6 导致 pitch=-149°，是这个 bug 的根因。
+        """
+        from algorithm.detector import FACE_3D_POINTS
+
+        points = {idx: (x, y, z) for idx, x, y, z in FACE_3D_POINTS}
+        chin_y = points[152][1]
+        nose_y = points[1][1]
+        self.assertGreater(chin_y, nose_y, "下巴在鼻尖下方，3D y 必须更大（与图像同向）")
+        # 眼睛在鼻尖上方，y 应为负
+        self.assertLess(points[33][1], nose_y)
+
+    def test_synthetic_head_down_angle_is_recovered(self):
+        """用已知角度的 3D 旋转投影再反解，验证 pitch 公式与参考点自洽。"""
+        import cv2
+        import numpy as np
+
+        from algorithm.detector import FACE_3D_POINTS, build_camera_matrix
+
+        cm, _ = build_camera_matrix(640, 480)
+        fx, cx, cy = cm[0][0], cm[0][2], cm[1][2]
+        pts3 = np.array([[x, y, z] for _, x, y, z in FACE_3D_POINTS], dtype=np.float64)
+        angle = 25.0
+        a = math.radians(angle)
+        Rx = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+        rot = (Rx @ pts3.T).T
+        z = rot[:, 2] + 400
+        p2 = np.column_stack([fx * rot[:, 0] / z + cx, fx * rot[:, 1] / z + cy])
+        ok, rv, _ = cv2.solvePnP(pts3, p2, cm, np.zeros((4, 1), dtype=np.float64))
+        self.assertTrue(ok)
+        R, _ = cv2.Rodrigues(rv)
+        recovered = math.degrees(math.atan2(R[2][1], R[2][2]))
+        self.assertAlmostEqual(recovered, angle, delta=2.0, msg="低头角应能被 pitch 公式准确还原")
+
+    def test_z_coordinate_changes_ear(self):
+        lm = [FakeLM(0.5, 0.5) for _ in range(468)]
+        lm[33] = FakeLM(0.30, 0.50, 0.0)
+        lm[133] = FakeLM(0.45, 0.50, 0.1)   # 只把眼宽这一条边拉上 z 分量
+        for idx in (160, 158, 144, 153):
+            y = 0.46 if idx in (160, 158) else 0.54
+            lm[idx] = FakeLM(0.35 if idx in (160, 144) else 0.40, y)
+        with patch.object(config, "EAR_USE_3D", False):
+            ear_2d = _ear(lm, LEFT_EYE)
+        with patch.object(config, "EAR_USE_3D", True):
+            ear_3d = _ear(lm, LEFT_EYE)
+        self.assertLess(ear_3d, ear_2d, "z 计入距离后分母变大，EAR 应下降")
+
+    def test_calibration_ignores_extreme_frames(self):
+        opens = [0.35] * config.CALIBRATE_FRAMES
+        closes = [0.08] * (config.CALIBRATE_FRAMES - 3) + [0.40] * 3
+        threshold = calibrate_threshold_from_samples(opens, closes)
+        mean_based = (sum(opens) / len(opens) + sum(closes) / len(closes)) / 2.0
+        self.assertIsNotNone(threshold)
+        self.assertLess(threshold, mean_based, "均值被没闭紧的帧抬高，四分位应更贴近真实分界")
+        self.assertAlmostEqual(threshold, (0.35 + 0.08) / 2.0, places=6)
+
+    def test_camera_matrix_cached_per_resolution(self):
+        import numpy as np
+
+        det = FrameDetector(
+            FakeLandmarker(make_eye_landmarks(0.04)), FakeLandmarker(), clock=FakeClock()
+        )
+        with patch("algorithm.detector.build_camera_matrix", wraps=build_camera_matrix) as spy:
+            det.process(np.zeros((10, 10, 3), dtype=np.uint8))
+            det.process(np.zeros((10, 10, 3), dtype=np.uint8))
+            det.process(np.zeros((20, 20, 3), dtype=np.uint8))
+            self.assertEqual(spy.call_count, 2, "同分辨率只建一次，换分辨率才重建")
+
+    def test_detector_finish_calibration_keeps_both_phases(self):
+        """回归：样本缓冲必须容得下 open+close 各 30 帧，旧 maxlen=30 会挤掉全部 open。"""
+        import numpy as np
+
+        det = FrameDetector(FakeLandmarker(make_eye_landmarks(0.04)), FakeLandmarker())
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        for _ in range(config.CALIBRATE_FRAMES):
+            det.calibrate_ear("open", frame)
+        det.face_det._landmarks = make_eye_landmarks(0.005)
+        for _ in range(config.CALIBRATE_FRAMES):
+            det.calibrate_ear("close", frame)
+        self.assertIsNotNone(det.finish_calibration())
+
+
+def make_pose_landmarks(nose_drop_ratio):
+    """造姿态关键点：耳距固定 0.15，nose 相对耳中点的下沉量由 ratio 决定。
+
+    其余点 visibility=1（在座），长度覆盖到 24（_pose_visibility 读 23/24）。
+    """
+    body = [FakeLM(0.5, 0.5, visibility=1.0) for _ in range(25)]
+    ear_mid_y = 0.5
+    ear_span = 0.15
+    body[7] = FakeLM(0.5 - ear_span / 2, ear_mid_y, visibility=1.0)   # 左耳
+    body[8] = FakeLM(0.5 + ear_span / 2, ear_mid_y, visibility=1.0)   # 右耳
+    body[0] = FakeLM(0.5, ear_mid_y + ear_span * nose_drop_ratio, visibility=1.0)  # 鼻
+    return body
+
+
+class TestHeadDownPoseFallback(unittest.TestCase):
+    """回归：低头时脸朝下会跟丢，姿态通道必须能独立触发低头。
+
+    这是用户实测 bug：低头画面显示 Status:normal / EAR:--，低头事件从不触发。
+    根因是低头判定完全写在 face 分支里，脸一丢 pitch=None 就跳过。
+    """
+
+    def setUp(self):
+        import numpy as np
+
+        self.frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.clock = FakeClock()
+
+    def _tick(self, det, pose, seconds, fps=15):
+        det.pose_det._pose_landmarks = pose
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            self.clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
+
+    def test_head_down_without_face_via_pose(self):
+        """脸全程跟丢（face=None），仅靠姿态关键点也能判出低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        # 正常坐姿 ratio≈0.35，采满基线
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        # 低头 ratio≈0.80（相对基线 +0.45 > 阈值 0.18）
+        with patch("algorithm.detector._head_pitch", return_value=None):
+            first = self._tick(det, make_pose_landmarks(0.80), 1.0)
+            self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
+            second = self._tick(det, make_pose_landmarks(0.80), 1.2)
+            self.assertIn("head_down", second, "脸丢了也必须靠姿态通道触发低头")
+
+    def test_normal_posture_no_false_head_down(self):
+        """正常坐姿（ratio 稳定在基线附近）不该误判低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        events = self._tick(det, make_pose_landmarks(0.35), 4.0)
+        self.assertNotIn("head_down", events)
+
+    def test_head_down_resets_when_sitting_up_without_face(self):
+        """脸跟丢时，坐直后低头计时同样要清零。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        self._tick(det, make_pose_landmarks(0.80), 1.5)   # 低头未触发
+        self._tick(det, make_pose_landmarks(0.35), 0.5)   # 坐直，清零
+        again = self._tick(det, make_pose_landmarks(0.80), 1.0)
+        self.assertNotIn("head_down", again, "坐直后须重新计时满 2 秒")
+
+    def test_one_head_down_with_jitterfires_only_once(self):
+        """核心回归：一次低头即使 ratio 在滞后带抖动，也只能上报一次。
+
+        用户实测低头一次却记 3 次（23:11:07/11/11/11:17）——ratio 在阈值
+        附近抖动，event 在 head_down/None 间跳变，下游去重被 None 重置。
+        修法：进入 0.58 / 退出 0.52 的滞后带 + 同一次低头只上报一次。
+        """
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        # 低头 2.2 秒 → 应触发且只触发一次
+        down1 = self._tick(det, make_pose_landmarks(0.80), 2.2)
+        self.assertEqual(down1.count("head_down"), 1, "一次低头应只上报一次")
+        # 保持低头，ratio 在滞后带 0.55 抖动 3 秒（未真正抬头）→ 不能再报
+        jitter = self._tick(det, make_pose_landmarks(0.55), 3.0)
+        self.assertNotIn("head_down", jitter, "抖动未真正抬头，不该重复上报")
+        # 继续低头回到 0.80 → 仍不能报
+        still_down = self._tick(det, make_pose_landmarks(0.80), 2.0)
+        self.assertNotIn("head_down", still_down, "同一次低头期间始终只报一次")
+        # 真正抬头（0.35 < 退出下限）→ 解锁
+        self._tick(det, make_pose_landmarks(0.35), 0.5)
+        # 再次低头 → 应能重新上报一次
+        down2 = self._tick(det, make_pose_landmarks(0.80), 2.2)
+        self.assertEqual(down2.count("head_down"), 1, "抬头后再次低头应重新上报一次")
+
+    def test_pose_ratio_helper(self):
+        from algorithm.detector import _pose_head_drop_ratio
+
+        self.assertAlmostEqual(_pose_head_drop_ratio(make_pose_landmarks(0.35)), 0.35, places=3)
+        self.assertAlmostEqual(_pose_head_drop_ratio(make_pose_landmarks(0.80)), 0.80, places=3)
+        self.assertIsNone(_pose_head_drop_ratio([]), "关键点不足应返回 None")
+
+
+class TestHeadDownFalsePositive(unittest.TestCase):
+    """回归：正常坐姿不能被误判为低头（用户实测一会话误记 43 次）。
+
+    根因两个：
+    1) 基线采一次就锁死，换坐姿/换时间点后失配；
+    2) 只看相对基线，没有绝对下限，正常波动也能超阈。
+
+    修法：基线滚动自适应 + 绝对下限 ratio>HEAD_DROP_ABS_MIN 双条件。
+    """
+
+    def setUp(self):
+        import numpy as np
+
+        self.frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.clock = FakeClock()
+
+    def _tick(self, det, pose, seconds, fps=15):
+        det.pose_det._pose_landmarks = pose
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            self.clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
+
+    def test_normal_ratio_wobble_no_false_positive(self):
+        """基线采自 0.35，之后在真实测得的 0.41~0.47 间波动，不该误判低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        events = []
+        for ratio in (0.41, 0.47, 0.42, 0.46, 0.45, 0.44):
+            events += self._tick(det, make_pose_landmarks(ratio), 0.5)
+        self.assertNotIn("head_down", events, "正常坐姿波动不能被误判低头")
+
+    def test_baseline_drift_adapts(self):
+        """基线锁定在 0.35 后，坐姿长期变为 0.45，基线应自适应跟上而非持续误判。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        old_baseline = det._head_drop_baseline
+        # 长期保持 0.45（正常坐姿，低于绝对下限），基线应滚动跟上
+        self._tick(det, make_pose_landmarks(0.45), 8.0)
+        self.assertGreater(det._head_drop_baseline, old_baseline, "基线应随正常坐姿上移")
+        events = self._tick(det, make_pose_landmarks(0.45), 3.0)
+        self.assertNotIn("head_down", events, "基线跟上后不该再误判")
+
+    def test_absolute_floor_blocks_false_positive(self):
+        """即使相对基线超标，ratio 未过绝对下限 0.58 也不判低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        # 人为把基线压到很低（模拟极端失配），ratio=0.50 相对超标但未过绝对下限
+        det._head_drop_baseline = 0.20
+        det._head_drop_samples.extend([0.20] * config.PITCH_BASELINE_FRAMES)
+        events = self._tick(det, make_pose_landmarks(0.50), 3.0)
+        self.assertNotIn("head_down", events, "ratio 未过绝对下限，必须守门")
+        # 真低头 ratio=0.80 仍能触发
+        with patch("algorithm.detector._head_pitch", return_value=None):
+            events = self._tick(det, make_pose_landmarks(0.80), 3.0)
+        self.assertIn("head_down", events, "真低头必须仍能触发")
 
 
 if __name__ == "__main__":

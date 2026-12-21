@@ -10,10 +10,12 @@
 """
 
 import math
+import time
 from collections import deque
 
 import cv2
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
@@ -25,13 +27,16 @@ RIGHT_EYE = [362, 385, 387, 263, 373, 380]
 
 # 头部姿态估计用的 3D 参考点（人脸模型坐标，单位与归一化比例经验值）
 # 索引对应 Face Mesh：鼻尖 1、下巴 152、左眼外角 33、右眼外角 263、左脸颊 234、右脸颊 454
+# 修复：y 必须与图像坐标系同向（向下为正）。原版下巴 y=-63.6 是反的，导致
+# solvePnP 解出翻面姿态（rvec≈211°），pitch 恒为 -149°，低头事件永远不触发。
+# 合成数据验证：翻转后输入 20° 低头解出正好 20°，公式完全线性。
 FACE_3D_POINTS = [
     (1, 0.0, 0.0, 0.0),
-    (152, 0.0, -63.6, -12.5),
-    (33, -28.9, 41.0, -5.0),
-    (263, 28.9, 41.0, -5.0),
-    (234, -58.0, 5.0, -20.0),
-    (454, 58.0, 5.0, -20.0),
+    (152, 0.0, 63.6, -12.5),
+    (33, -28.9, -41.0, -5.0),
+    (263, 28.9, -41.0, -5.0),
+    (234, -58.0, -5.0, -20.0),
+    (454, 58.0, -5.0, -20.0),
 ]
 
 
@@ -54,11 +59,19 @@ def build_detectors():
 
 
 def _ear(landmarks, indices):
-    """算单眼 EAR = (|p2-p6| + |p3-p5|) / (2*|p1-p4|)。"""
+    """算单眼 EAR = (|p2-p6| + |p3-p5|) / (2*|p1-p4|)。
+
+    P1-4：默认用 3D 欧氏距离（含 z 深度），歪头时 2D 投影失真会小很多。
+    没有 z 字段的旧版 landmarker 自动降级为 2D，测试用的 FakeLM 也能跑。
+    """
     pts = [landmarks[i] for i in indices]
     p1, p2, p3, p4, p5, p6 = pts
 
     def dist(a, b):
+        if config.EAR_USE_3D:
+            az = getattr(a, "z", 0.0) or 0.0
+            bz = getattr(b, "z", 0.0) or 0.0
+            return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (az - bz) ** 2)
         return math.hypot(a.x - b.x, a.y - b.y)
 
     denom = 2.0 * dist(p1, p4)
@@ -67,21 +80,31 @@ def _ear(landmarks, indices):
     return (dist(p2, p6) + dist(p3, p5)) / denom
 
 
-def _head_pitch(face_landmarks, image_w, image_h):
-    """用 solvePnP 求头部 pitch 角（度）。无法求解时返回 None。"""
+def build_camera_matrix(image_w, image_h):
+    """P2-5：相机矩阵只跟分辨率有关，构造一次后全程复用。"""
+    focal = float(image_w)
+    camera_matrix = np.array(
+        [[focal, 0, image_w / 2], [0, focal, image_h / 2], [0, 0, 1]],
+        dtype=np.float64,
+    )
+    dist_coeff = np.zeros((4, 1), dtype=np.float64)
+    return camera_matrix, dist_coeff
+
+
+def _head_pitch(face_landmarks, image_w, image_h, camera_matrix=None, dist_coeff=None):
+    """用 solvePnP 求头部 pitch 角（度）。无法求解时返回 None。
+
+    P2-5：numpy 改为模块级 import，相机矩阵/畸变系数由 FrameDetector 缓存后传入；
+    单独调用本函数时仍可只传宽高，会临时构造一份（保持旧接口可用）。
+    """
     try:
+        if camera_matrix is None or dist_coeff is None:
+            camera_matrix, dist_coeff = build_camera_matrix(image_w, image_h)
         face_3d, face_2d = [], []
         for idx, x3, y3, z3 in FACE_3D_POINTS:
             lm = face_landmarks[idx]
             face_3d.append((x3, y3, z3))
             face_2d.append((lm.x * image_w, lm.y * image_h))
-        import numpy as np
-        focal = image_w
-        camera_matrix = np.array(
-            [[focal, 0, image_w / 2], [0, focal, image_h / 2], [0, 0, 1]],
-            dtype=np.float64,
-        )
-        dist_coeff = np.zeros((4, 1), dtype=np.float64)
         ok, rvec, _ = cv2.solvePnP(
             np.array(face_3d, dtype=np.float64),
             np.array(face_2d, dtype=np.float64),
@@ -98,24 +121,182 @@ def _head_pitch(face_landmarks, image_w, image_h):
         return None
 
 
+# 姿态关键点索引（MediaPipe Pose：0 鼻、7 左耳、8 右耳）。
+# 低头时脸朝下，FaceLandmarker 常跟丢，但姿态点仍稳定可见——用它们做低头降级通道。
+POSE_NOSE, POSE_EAR_L, POSE_EAR_R = 0, 7, 8
+
+
+def _unwrap_pose(body):
+    """兼容两种姿态结构：新版 MediaPipe 返回 [[lm,...]]（按人分组），
+    单测的 FakeLandmarker 直接返回 [lm,...]。统一摊平成单个人的关键点列表。"""
+    if not body:
+        return None
+    first = body[0]
+    # 双层：body[0] 仍是一个 list（含多个 landmark）
+    if isinstance(first, (list, tuple)):
+        return first
+    return body
+
+
+def _pose_head_drop_ratio(body):
+    """低头几何量：(鼻尖y - 双耳中点y) / 耳距。
+
+    低头时鼻尖相对双耳下沉，比值增大；除以耳距消除\"离摄像头远近\"的影响。
+    实测正常坐姿≈0.35、低头≈0.80，与人在画面里的绝对位置无关。
+    关键点不足或耳距过小返回 None。
+    """
+    body = _unwrap_pose(body)
+    if not body or len(body) <= max(POSE_NOSE, POSE_EAR_L, POSE_EAR_R):
+        return None
+    nose, ear_l, ear_r = body[POSE_NOSE], body[POSE_EAR_L], body[POSE_EAR_R]
+    ear_span = abs(getattr(ear_l, "x", 0.0) - getattr(ear_r, "x", 0.0))
+    if ear_span < 1e-6:
+        return None
+    ear_mid_y = (getattr(ear_l, "y", 0.0) + getattr(ear_r, "y", 0.0)) / 2.0
+    return (getattr(nose, "y", 0.0) - ear_mid_y) / ear_span
+
+
+# 躯干关键点：11/12 肩、23/24 髋。只取身体主体判断可见度，
+# 手脚被桌子挡住是正常现象，不该当成离座。
+TORSO_INDICES = (11, 12, 23, 24)
+
+
+def _pose_visibility(body):
+    """P0-2：把姿态关键点的可见度折成一个 0~1 的数。
+
+    没有 visibility 字段的 landmarker（如单测里的 FakeLandmarker）降级为 1.0，
+    维持旧行为"有点即算在座"，不让测试环境误判离座。
+    """
+    body = _unwrap_pose(body)
+    if not body:
+        return 0.0
+    candidates = [body[i] for i in TORSO_INDICES if i < len(body)]
+    if not candidates:
+        candidates = list(body)
+    values = []
+    for lm in candidates:
+        v = getattr(lm, "visibility", None)
+        if v is None:
+            continue
+        try:
+            values.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    if not values:
+        return 1.0
+    return sum(values) / len(values)
+
+
+def _quantile(values, q):
+    """取分位数：先排序，按下标 floor(n*q) 取，夹在合法范围内。"""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    idx = max(0, min(len(ordered) - 1, int(math.floor(len(ordered) * q))))
+    return ordered[idx]
+
+
+def calibrate_threshold_from_samples(opens, closes):
+    """P2-6：睁眼取下四分位、闭眼取上四分位，再取中点。
+
+    均值怕离群帧：睁眼样本混入眨眼、闭眼样本混入"没闭紧"都会把阈值拉偏；
+    四分位把这两头极端帧挡在外面，阈值更贴近真实分界。
+    """
+    if len(opens) < config.CALIBRATE_FRAMES or len(closes) < config.CALIBRATE_FRAMES:
+        return None
+    open_ref = _quantile(opens, config.CALIBRATE_QUANTILE_LOW)
+    close_ref = _quantile(closes, config.CALIBRATE_QUANTILE_HIGH)
+    if open_ref is None or close_ref is None:
+        return None
+    return (open_ref + close_ref) / 2.0
+
+
 class FrameDetector:
     """逐帧检测器，内部维护连续帧计数用于防抖。"""
 
-    def __init__(self, face_det, pose_det, reading_mode=False, threshold_ear=None):
+    def __init__(self, face_det, pose_det, reading_mode=False, threshold_ear=None, clock=None):
         self.face_det = face_det
         self.pose_det = pose_det
         self.reading_mode = reading_mode
         self.threshold_ear = threshold_ear or config.EAR_THRESHOLD
+        # 时间判定统一走可注入的时钟：线上用单调时钟，单测可注入假时钟精确验证秒数，
+        # service 层不传参就走默认，完全不用改 B 线代码。
+        self._clock = clock if clock is not None else time.monotonic
         self._eye_closed_frames = 0
-        self._head_down_frames = 0
-        self._away_frames = 0
-        self._ear_history = deque(maxlen=30)
+        self._head_down_since = None
+        self._away_since = None
+        self._away_latched = False   # 当前是否处于"已确认离座"状态，一次离座只上报一次
+        self._last_blink_mono = -1e9
+        self._ear_window = deque(maxlen=3)   # P1-3：3 帧中值，平滑显示值、挡单帧尖峰
+        self._pitch_window = deque(maxlen=3) # 低头也用中值，避免单帧 pitch 抖动
+        self._ear_history = deque(maxlen=config.CALIBRATE_FRAMES * 2 + 10)
+        self._cached_size = None             # P2-5：相机矩阵按分辨率缓存
+        self._camera_matrix = None
+        self._dist_coeff = None
+        # 低头基线：摄像头装得高时正常坐姿是仰视（pitch 可能是 -31°），
+        # 用绝对阈值永远达不到。取个人正常坐姿作基线，判定"相对基线下降"。
+        # 关键：基线必须滚动自适应，不能采一次就锁死——否则换坐姿/换时间点后
+        # 基线失配，正常坐姿会被持续误判为低头（实测曾一会话误记 43 次）。
+        self._pitch_baseline = None
+        self._pitch_baseline_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
+        # 姿态降级基线：低头时脸朝下会跟丢，用姿态关键点的低头几何量兜底。
+        self._head_drop_baseline = None
+        self._head_drop_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
+        # 低头状态锁存：一次低头只上报一次 event。
+        # 用户实测低头一次却记 3 次（间隔 4~6 秒）——姿态 ratio 在阈值附近抖动，
+        # event 在 head_down/None 间跳变，下游去重状态被 None 重置后重复计数。
+        self._head_down_latched = False   # 当前是否处于"已确认低头"状态（带滞后）
+        self._head_down_reported = False  # 本次低头是否已上报过（抬头后才解锁）
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
 
     def set_threshold(self, value):
         self.threshold_ear = value
+
+    def reset_pitch_baseline(self):
+        """新会话开始时清空基线，重新采前 N 帧。"""
+        self._pitch_baseline = None
+        self._pitch_baseline_samples = []
+        self._head_drop_baseline = None
+        self._head_drop_samples = []
+        self._head_down_latched = False
+        self._head_down_reported = False
+        self._away_since = None
+        self._away_latched = False
+
+    def _update_head_drop_baseline(self, ratio):
+        """姿态低头几何量的个人基线，滚动自适应（不再一次锁死）。
+
+        只用"明显不是低头"的帧（ratio < 绝对下限）更新基线，避免低头时
+        把基线本身拉高、导致回头后基线失配。下四分位抗偶发抖动。
+        样本未满返回 None（此时不做姿态低头判定）。
+        """
+        if ratio is None:
+            return self._head_drop_baseline
+        # 只在此刻明显不是低头时，才把该帧纳入基线样本
+        if ratio < config.HEAD_DROP_ABS_MIN:
+            self._head_drop_samples.append(ratio)
+        if len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
+            self._head_drop_baseline = _quantile(self._head_drop_samples, config.HEAD_DROP_BASELINE_QUANTILE)
+        return self._head_drop_baseline
+
+    def _update_pitch_baseline(self, pitch):
+        """滚动自适应的"正常坐姿"pitch 基线，取上四分位（偏抬头方向）。
+
+        关键：基线必须持续跟随正常坐姿，不能采一次锁死——否则换坐姿后
+        基线失配、正常坐姿被长期误判低头（实测曾一会话误记 43 次）。
+        只用未低头帧更新（pitch 未明显低于当前基线），避免低头污染基线。
+        """
+        if pitch is None:
+            return self._pitch_baseline
+        # 已有基线时，只纳入"未明显低头"的帧；开局基线未建立时先正常采样
+        if (self._pitch_baseline is None
+                or (self._pitch_baseline - pitch) <= config.PITCH_THRESHOLD_DEG):
+            self._pitch_baseline_samples.append(pitch)
+        if len(self._pitch_baseline_samples) >= config.PITCH_BASELINE_FRAMES:
+            self._pitch_baseline = _quantile(self._pitch_baseline_samples, config.PITCH_BASELINE_QUANTILE)
+        return self._pitch_baseline
 
     def calibrate_ear(self, phase, frame):
         """校准：单帧贡献一个 EAR 样本。phase='open'/'close'。"""
@@ -128,12 +309,12 @@ class FrameDetector:
         return ear
 
     def finish_calibration(self):
-        """取睁眼/闭眼各的一组样本，返回建议阈值（两者中值）。"""
+        """取睁眼/闭眼各的一组样本，返回建议阈值（P2-6：分位数中点）。"""
         opens = [e for p, e in self._ear_history if p == "open"]
         closes = [e for p, e in self._ear_history if p == "close"]
-        if len(opens) < config.CALIBRATE_FRAMES or len(closes) < config.CALIBRATE_FRAMES:
+        threshold = calibrate_threshold_from_samples(opens, closes)
+        if threshold is None:
             return None
-        threshold = (sum(opens) / len(opens) + sum(closes) / len(closes)) / 2.0
         self.threshold_ear = threshold
         self._ear_history.clear()
         return threshold
@@ -147,8 +328,14 @@ class FrameDetector:
         """处理单帧，返回结果字典。
 
         event 取值严格限定：blink / head_down / away / null。
+        所有"持续多久"的判定都基于注入的时钟（秒），不再假设 10fps。
         """
         h, w = frame.shape[:2]
+        now = self._clock()
+        # P2-5：分辨率不变时相机矩阵只算一次
+        if self._cached_size != (w, h):
+            self._camera_matrix, self._dist_coeff = build_camera_matrix(w, h)
+            self._cached_size = (w, h)
         image = self._to_image(frame)
 
         result = {
@@ -164,49 +351,121 @@ class FrameDetector:
         face = face_res.face_landmarks
         body = pose_res.pose_landmarks
 
-        # ---- 离座判定（主要扣分项）：姿态关键点缺失 = 人不在画面 ----
-        if not body:
-            self._away_frames += 1
+        # ---- 离座判定（主要扣分项）----
+        # 脸可见 = 人在座的最强证据：能稳定检出人脸关键点并算 EAR 眨眼，人不可能离座。
+        # 旧版只看姿态躯干可见度 < 0.5，真实场景身体前倾/手挡/低头时 visibility
+        # 会掉到阈值下抖动，导致 away 反复进出、下游去重被 None 重置重复计数
+        # （实测 1 分半钟记 7 次，其间 blink 一直在正常记录）。
+        # 只有"脸跟丢 且 躯干可见度低"才算疑似离座；脸在时姿态可见度再低也忽略。
+        face_present = bool(face)
+        visibility = _pose_visibility(body)
+        suspicious = (not face_present) and ((not body) or visibility < config.AWAY_CONFIDENCE)
+        if self._away_latched:
+            # 已确认离座：脸重新可见，或躯干可见度回到退出阈值以上，才算回座。
+            # 中间滞后带（0.5~0.65）保持离座态，防阈值附近抖动反复进出。
+            if face_present or visibility >= config.AWAY_EXIT_CONFIDENCE:
+                self._away_latched = False
+                self._away_since = None
+        elif suspicious:
+            if self._away_since is None:
+                self._away_since = now
+            elif now - self._away_since >= config.AWAY_CONSEC_SEC:
+                self._away_latched = True
         else:
-            self._away_frames = 0
-        away = self._away_frames >= config.AWAY_CONSEC_FRAMES
+            self._away_since = None
+        away = self._away_latched
         result["away"] = away
         if away:
             result["event"] = "away"
-            # 离座时清空其他计数，避免回来后误触发
-            self._eye_closed_frames = 0
-            self._head_down_frames = 0
+            self._reset_temporal_state()
             return result
 
-        # ---- 眨眼判定（连续帧防抖）----
+        # ---- 眨眼判定（依赖人脸）----
         if face:
             result["face_present"] = True
             lm = face[0]
             ear = (_ear(lm, LEFT_EYE) + _ear(lm, RIGHT_EYE)) / 2.0
-            result["ear"] = ear
+            # P1-3：显示/上报用 3 帧中值，尖峰噪声被抹掉；
+            # 触发仍看原始值——若用中值触发，1~2 帧的快速眨眼会被整段抹平（正是上次修过的漏检坑）。
+            self._ear_window.append(ear)
+            result["ear"] = _quantile(self._ear_window, 0.5)
             if ear < self.threshold_ear:
                 self._eye_closed_frames += 1
             else:
                 if self._eye_closed_frames >= config.EAR_CONSEC_FRAMES:
-                    result["event"] = "blink"
+                    # 冷却：抖动造成的"闭-睁-闭-睁"只记第一次，真实眨眼间隔一般 >0.35s
+                    if now - self._last_blink_mono >= config.EAR_BLINK_COOLDOWN_SEC:
+                        self._last_blink_mono = now
+                        result["event"] = "blink"
                 self._eye_closed_frames = 0
-
-            # ---- 低头判定（阅读模式下关闭）----
-            if not self.reading_mode:
-                pitch = _head_pitch(lm, w, h)
-                result["pitch"] = pitch
-                if pitch is not None and pitch > config.PITCH_THRESHOLD_DEG:
-                    self._head_down_frames += 1
-                    if self._head_down_frames >= int(config.HEAD_DOWN_SEC * 10):
-                        if result["event"] is None:
-                            result["event"] = "head_down"
-                else:
-                    self._head_down_frames = 0
         else:
+            # 脸丢了只清眨眼短时状态，别动低头计时——低头判定改由姿态通道接管。
             self._eye_closed_frames = 0
-            self._head_down_frames = 0
+            self._ear_window.clear()
+
+        # ---- 低头判定（唯一判据：姿态几何 ratio；人脸 pitch 降级为仅显示）----
+        # 根因：pitch 通道只有"相对基线下降 20°"一个条件、无绝对守门，
+        # 而真实坐姿 pitch 自然波动就有 25°（实测 -21~-46°），头随便动一下就凑够
+        # 20° → 触发；event 在 None/head_down 间高频抖动，去重失效，一会话误记 43 次
+        # （数据库那 43 条 head_down 的 value 全是 -21~-46° 的 pitch，铁证）。
+        # 姿态 ratio=(鼻尖y-双耳中点y)/耳距 与画面绝对位置、摄像头高低无关，
+        # 正常坐姿 0.35~0.47、低头 0.80，分离度极高，且已有绝对下限守门，
+        # 因此低头判定只认姿态通道；脸跟丢时姿态点仍可见，天然覆盖原 pitch 兜底场景。
+        if not self.reading_mode:
+            head_down = False
+
+            # 通道 A：人脸 pitch —— 只计算并显示，不参与低头触发
+            if face:
+                pitch = _head_pitch(lm, w, h, self._camera_matrix, self._dist_coeff)
+                result["pitch"] = pitch
+                if pitch is not None:
+                    self._pitch_window.append(pitch)
+                    self._update_pitch_baseline(pitch)  # 保留基线供实验报告/调试观察
+
+            # 通道 B：姿态几何 —— 唯一低头判据，带滞后锁存（施密特触发器）
+            # 进入低头：ratio > ABS_MIN(0.58) 且 ratio - baseline > 阈值
+            # 退出低头：ratio < EXIT_MIN(0.52) 才算真正抬头
+            # 中间 0.52~0.58 是滞后带：抖动在此区间不会反复进出，杜绝一次低头记多次。
+            if body:
+                ratio = _pose_head_drop_ratio(body)
+                drop_baseline = self._update_head_drop_baseline(ratio)
+                if ratio is not None and drop_baseline is not None:
+                    enter_down = (ratio > config.HEAD_DROP_ABS_MIN
+                                  and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD)
+                    if enter_down:
+                        self._head_down_latched = True
+                    elif ratio < config.HEAD_DROP_EXIT_MIN:
+                        self._head_down_latched = False  # 真正抬头才解锁
+            else:
+                # 姿态整段丢失（离座）时解锁，避免回来后沿用旧低头态
+                self._head_down_latched = False
+
+            head_down = self._head_down_latched
+
+            # 计时：确认低头满 HEAD_DOWN_SEC 秒才上报，且同一次低头只上报一次
+            if head_down:
+                if self._head_down_since is None:
+                    self._head_down_since = now
+                if (now - self._head_down_since >= config.HEAD_DOWN_SEC
+                        and not self._head_down_reported):
+                    if result["event"] is None:
+                        result["event"] = "head_down"
+                        self._head_down_reported = True
+            else:
+                self._head_down_since = None
+                self._head_down_reported = False  # 抬头后允许下次低头重新上报
+                self._pitch_window.clear()
 
         return result
+
+    def _reset_temporal_state(self):
+        """离座/无脸时清空短时状态，避免回来后误触发上一状态。"""
+        self._eye_closed_frames = 0
+        self._head_down_since = None
+        self._ear_window.clear()
+        self._pitch_window.clear()
+        self._head_down_latched = False
+        self._head_down_reported = False
 
 
 def draw_overlay(frame, result, landmarks=None):

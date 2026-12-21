@@ -16,13 +16,30 @@ FACE_MODEL = MODEL_DIR / "face_landmarker.task"
 POSE_MODEL = MODEL_DIR / "pose_landmarker.task"
 DB_PATH = BASE_DIR / "data" / "focusmirror.db"
 
-# ---- 检测阈值（经验参考值，联调后实测回填）----
-EAR_THRESHOLD = 0.25          # EAR 低于此值视为闭眼
-EAR_CONSEC_FRAMES = 1         # 连续 N 帧闭眼记一次眨眼（15fps 下用 1 帧，自然眨眼仅 100-150ms）
-PITCH_THRESHOLD_DEG = 20.0    # 头部 pitch 超过此角度视为低头
-HEAD_DOWN_SEC = 2.0           # 低头持续 N 秒才算一次事件
-AWAY_CONFIDENCE = 0.5         # 姿态关键点置信度低于此值视为离座
-AWAY_CONSEC_FRAMES = 15       # 连续 N 帧低置信度才判定离座（防抖）
+# ---- 检测阈值（12/21 实测回填；判定一律按"秒"，不再按帧数写死）----
+EAR_THRESHOLD = 0.25          # EAR 低于此值视为闭眼（实测睁眼≈0.36 / 闭眼≈0.22，实时≈0.47）
+EAR_USE_3D = True             # 用 MediaPipe 的 z 坐标算 3D 距离，歪头时 EAR 更稳
+EAR_CONSEC_FRAMES = 1         # 连续 N 帧闭眼进入"闭眼态"；自然眨眼仅 100-150ms，不能用 3
+EAR_BLINK_COOLDOWN_SEC = 0.35 # 两次眨眼最小间隔，挡掉单帧抖动被数成两次（配合 3 帧中值）
+PITCH_THRESHOLD_DEG = 20.0    # 相对"正常坐姿基线"低头超过此角度视为低头（不是绝对角度）
+PITCH_BASELINE_FRAMES = 30    # 取前 N 帧 pitch 作为个人基线（约 2 秒，适配摄像头装高装低）
+PITCH_BASELINE_QUANTILE = 0.75 # 基线上四分位（偏抬头），抗开局低头污染
+# 姿态降级通道：低头时脸朝下，FaceLandmarker 常跟丢（pitch=None），但姿态关键点仍稳定可见。
+# 用 (鼻尖y - 双耳中点y)/耳距 作低头指标：实测正常坐姿≈0.35~0.47、低头≈0.80，与画面位置无关。
+# 双条件防误触发：必须同时满足「绝对超过下限」+「相对基线增大」才算低头。
+# 只靠相对基线会被"基线锁死+坐姿变化"坑（曾误触发 43 次）；绝对下限保证正常坐姿永不误判。
+HEAD_DROP_ABS_MIN = 0.58          # 绝对下限：正常坐姿实测最高 0.47，留缓冲到 0.58；低于此值绝不判低头
+HEAD_DROP_EXIT_MIN = 0.52         # 退出滞后：ratio 须回落到 0.52 以下才算抬头（比进入下限低 0.06，防阈值附近抖动反复进出）
+HEAD_DROP_RATIO_THRESHOLD = 0.15  # 相对基线增大超过此值才算低头（配合绝对下限，可适度放宽覆盖轻度低头）
+HEAD_DROP_BASELINE_QUANTILE = 0.25 # 基线下四分位（偏抬头），抗开局低头污染
+HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
+AWAY_CONFIDENCE = 0.5         # 姿态躯干可见度低于此值=疑似离座（仅在人脸跟丢时才用，脸可见一律算在座）
+AWAY_EXIT_CONFIDENCE = 0.65   # 退出滞后：离座后须脸重现或躯干可见度回到此值以上才算回座（防阈值抖动反复进出）
+AWAY_CONSEC_SEC = 1.5         # 连续低置信度持续秒数（防抖，替代旧 AWAY_CONSEC_FRAMES=15@10fps）
+# 兼容旧配置：下面两个常量只做保留，判定已改用上面的秒数版本
+AWAY_CONSEC_FRAMES = 15
+CALIBRATE_QUANTILE_LOW = 0.25  # 睁眼样本取下四分位：排除中途眨眼混进来的极低帧
+CALIBRATE_QUANTILE_HIGH = 0.75 # 闭眼样本取上四分位：排除没闭紧混进来的极高帧
 
 # ---- 评分权重 ----
 SCORE_BASE = 100.0

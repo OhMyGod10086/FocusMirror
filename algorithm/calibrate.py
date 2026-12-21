@@ -3,12 +3,12 @@
 前端调用 /api/calibrate：
 1. phase=open 时用户睁眼对着摄像头，采集若干帧
 2. phase=close 时闭眼，采集若干帧
-3. finish() 取两组 EAR 均值，返回建议阈值并写回 detector
+3. finish() 取睁眼低分位 / 闭眼高分位的中点，返回建议阈值并写回 detector
 
 校准是 P0 功能，对准确率帮助大；报告中如实写这是经验方法。
 """
 
-import config
+from algorithm.detector import calibrate_threshold_from_samples
 
 
 class CalibrationSession:
@@ -31,11 +31,14 @@ class CalibrationSession:
         return {p: len(v) for p, v in self._samples.items()}
 
     def finish(self):
-        """样本足够则算建议阈值并写回 detector，否则返回 None。"""
-        need = config.CALIBRATE_FRAMES
+        """样本足够则算建议阈值并写回 detector，否则返回 None。
+
+        P2-6：用睁眼下四分位 / 闭眼上四分位的中点，不再用均值中点，
+        中途眨眼或没闭紧的极端帧不会把阈值拉偏。
+        """
         opens, closes = self._samples["open"], self._samples["close"]
-        if len(opens) < need or len(closes) < need:
+        threshold = calibrate_threshold_from_samples(opens, closes)
+        if threshold is None:
             return None
-        threshold = (sum(opens) / len(opens) + sum(closes) / len(closes)) / 2.0
         self.detector.set_threshold(threshold)
         return round(threshold, 4)
