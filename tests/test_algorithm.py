@@ -3,6 +3,7 @@
 运行：python -m unittest tests/test_algorithm.py -v
 """
 
+import math
 import sys
 import time
 import unittest
@@ -175,25 +176,45 @@ class TestTimeBasedJudgement(unittest.TestCase):
             events.append(det.process(self.frame)["event"])
         return events
 
-    def test_head_down_needs_full_two_seconds(self):
+    def test_head_down_relative_to_baseline_needs_full_two_seconds(self):
+        """低头 = 相对个人基线下降超过阈值，且要满 2 秒。
+
+        摄像头装高时正常坐姿 pitch 是负的（仰视），绝对阈值永远达不到——
+        这个 bug 曾导致低头事件从头到尾不触发。
+        """
         clock = FakeClock()
         det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
-        with patch("algorithm.detector._head_pitch", return_value=30.0):
-            first = self._tick(det, clock, 1.0)   # 15 帧 = 1 秒，旧代码 20 帧就会误触发
-            self.assertNotIn("head_down", first)
-            second = self._tick(det, clock, 1.2)  # 累计 2.2 秒
+        # 前 30 帧正常坐姿：pitch=-31°（仰视），建立基线
+        with patch("algorithm.detector._head_pitch", return_value=-31.0):
+            warmup = self._tick(det, clock, config.PITCH_BASELINE_FRAMES / 15.0)
+            self.assertNotIn("head_down", warmup, "基线采样期不该触发")
+        # 低头：pitch 从 -31° 降到 -55°（下降 24° > 20° 阈值）
+        with patch("algorithm.detector._head_pitch", return_value=-55.0):
+            first = self._tick(det, clock, 1.0)
+            self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
+            second = self._tick(det, clock, 1.2)
             self.assertIn("head_down", second)
+
+    def test_absolute_pitch_below_threshold_is_not_head_down(self):
+        """回归：正对仰视 pitch=-31°（绝对值 >20°）不能被误判成低头。"""
+        clock = FakeClock()
+        det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
+        with patch("algorithm.detector._head_pitch", return_value=-31.0):
+            events = self._tick(det, clock, 4.0)
+            self.assertNotIn("head_down", events)
 
     def test_head_down_resets_when_looking_up(self):
         clock = FakeClock()
         det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
-        with patch("algorithm.detector._head_pitch", return_value=30.0):
-            self._tick(det, clock, 1.5)
-        with patch("algorithm.detector._head_pitch", return_value=0.0):
-            self._tick(det, clock, 0.5)
-        with patch("algorithm.detector._head_pitch", return_value=30.0):
+        with patch("algorithm.detector._head_pitch", return_value=-31.0):
+            self._tick(det, clock, config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        with patch("algorithm.detector._head_pitch", return_value=-55.0):
+            self._tick(det, clock, 1.5)  # 低头 1.5 秒，未触发
+        with patch("algorithm.detector._head_pitch", return_value=-31.0):
+            self._tick(det, clock, 0.5)  # 抬头，计时清零
+        with patch("algorithm.detector._head_pitch", return_value=-55.0):
             again = self._tick(det, clock, 1.0)
-            self.assertNotIn("head_down", again, "抬头后必须重新计时")
+            self.assertNotIn("head_down", again, "抬头后必须重新计时满 2 秒")
 
     def test_low_visibility_away_only_after_duration(self):
         clock = FakeClock()
@@ -266,6 +287,42 @@ class TestBlinkDebounce(unittest.TestCase):
 
 class TestEar3DAndCalibration(unittest.TestCase):
     """P1-4 / P2-5 / P2-6。"""
+
+    def test_face_3d_y_axis_matches_image_coordinates(self):
+        """回归：下巴 y 必须为正（图像 y 向下），否则 solvePnP 解出翻面姿态、低头永远不触发。
+
+        原版下巴 y=-63.6 导致 pitch=-149°，是这个 bug 的根因。
+        """
+        from algorithm.detector import FACE_3D_POINTS
+
+        points = {idx: (x, y, z) for idx, x, y, z in FACE_3D_POINTS}
+        chin_y = points[152][1]
+        nose_y = points[1][1]
+        self.assertGreater(chin_y, nose_y, "下巴在鼻尖下方，3D y 必须更大（与图像同向）")
+        # 眼睛在鼻尖上方，y 应为负
+        self.assertLess(points[33][1], nose_y)
+
+    def test_synthetic_head_down_angle_is_recovered(self):
+        """用已知角度的 3D 旋转投影再反解，验证 pitch 公式与参考点自洽。"""
+        import cv2
+        import numpy as np
+
+        from algorithm.detector import FACE_3D_POINTS, build_camera_matrix
+
+        cm, _ = build_camera_matrix(640, 480)
+        fx, cx, cy = cm[0][0], cm[0][2], cm[1][2]
+        pts3 = np.array([[x, y, z] for _, x, y, z in FACE_3D_POINTS], dtype=np.float64)
+        angle = 25.0
+        a = math.radians(angle)
+        Rx = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
+        rot = (Rx @ pts3.T).T
+        z = rot[:, 2] + 400
+        p2 = np.column_stack([fx * rot[:, 0] / z + cx, fx * rot[:, 1] / z + cy])
+        ok, rv, _ = cv2.solvePnP(pts3, p2, cm, np.zeros((4, 1), dtype=np.float64))
+        self.assertTrue(ok)
+        R, _ = cv2.Rodrigues(rv)
+        recovered = math.degrees(math.atan2(R[2][1], R[2][2]))
+        self.assertAlmostEqual(recovered, angle, delta=2.0, msg="低头角应能被 pitch 公式准确还原")
 
     def test_z_coordinate_changes_ear(self):
         lm = [FakeLM(0.5, 0.5) for _ in range(468)]

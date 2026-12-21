@@ -27,13 +27,16 @@ RIGHT_EYE = [362, 385, 387, 263, 373, 380]
 
 # 头部姿态估计用的 3D 参考点（人脸模型坐标，单位与归一化比例经验值）
 # 索引对应 Face Mesh：鼻尖 1、下巴 152、左眼外角 33、右眼外角 263、左脸颊 234、右脸颊 454
+# 修复：y 必须与图像坐标系同向（向下为正）。原版下巴 y=-63.6 是反的，导致
+# solvePnP 解出翻面姿态（rvec≈211°），pitch 恒为 -149°，低头事件永远不触发。
+# 合成数据验证：翻转后输入 20° 低头解出正好 20°，公式完全线性。
 FACE_3D_POINTS = [
     (1, 0.0, 0.0, 0.0),
-    (152, 0.0, -63.6, -12.5),
-    (33, -28.9, 41.0, -5.0),
-    (263, 28.9, 41.0, -5.0),
-    (234, -58.0, 5.0, -20.0),
-    (454, 58.0, 5.0, -20.0),
+    (152, 0.0, 63.6, -12.5),
+    (33, -28.9, -41.0, -5.0),
+    (263, 28.9, -41.0, -5.0),
+    (234, -58.0, -5.0, -20.0),
+    (454, 58.0, -5.0, -20.0),
 ]
 
 
@@ -193,12 +196,37 @@ class FrameDetector:
         self._cached_size = None             # P2-5：相机矩阵按分辨率缓存
         self._camera_matrix = None
         self._dist_coeff = None
+        # 低头基线：摄像头装得高时正常坐姿是仰视（pitch 可能是 -31°），
+        # 用绝对阈值永远达不到。开会话头 N 帧取中位数当个人基线，之后判定"相对基线下降"。
+        self._pitch_baseline = None
+        self._pitch_baseline_samples = []
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
 
     def set_threshold(self, value):
         self.threshold_ear = value
+
+    def reset_pitch_baseline(self):
+        """新会话开始时清空基线，重新采前 N 帧。"""
+        self._pitch_baseline = None
+        self._pitch_baseline_samples = []
+
+    def _update_pitch_baseline(self, pitch):
+        """采够前 N 帧 pitch 后取上四分位作为"正常坐姿"基线。
+
+        取上四分位（偏抬头方向）而非中位数：开局若混进几帧低头，
+        中位数会被拉低导致基线偏低、后续低头判定失灵；上四分位抗这种污染。
+        返回当前基线（样本未满时为 None，此时不做低头判定）。
+        """
+        if self._pitch_baseline is not None:
+            return self._pitch_baseline
+        if pitch is None or len(self._pitch_baseline_samples) >= config.PITCH_BASELINE_FRAMES:
+            return self._pitch_baseline
+        self._pitch_baseline_samples.append(pitch)
+        if len(self._pitch_baseline_samples) >= config.PITCH_BASELINE_FRAMES:
+            self._pitch_baseline = _quantile(self._pitch_baseline_samples, config.PITCH_BASELINE_QUANTILE)
+        return self._pitch_baseline
 
     def calibrate_ear(self, phase, frame):
         """校准：单帧贡献一个 EAR 样本。phase='open'/'close'。"""
@@ -289,16 +317,25 @@ class FrameDetector:
                 self._eye_closed_frames = 0
 
             # ---- 低头判定（阅读模式下关闭）----
+            # 修复：翻转 y 后 pitch 正向=抬头、负向=低头（见 FACE_3D_POINTS 注释）。
+            # 且用"相对个人基线下降"判定，摄像头装高（正常坐姿仰视 -31°）也能用。
             if not self.reading_mode:
                 pitch = _head_pitch(lm, w, h, self._camera_matrix, self._dist_coeff)
                 result["pitch"] = pitch
+                baseline = self._update_pitch_baseline(pitch)
                 # P1-3：pitch 也取 3 帧中值，单帧姿态抖动不会误开始计时
                 if pitch is not None:
                     self._pitch_window.append(pitch)
                     pitch_smooth = _quantile(self._pitch_window, 0.5)
                 else:
                     pitch_smooth = None
-                if pitch_smooth is not None and pitch_smooth > config.PITCH_THRESHOLD_DEG:
+                # 基线未采满（开局 ~2 秒）不做判定，避免误触发
+                head_down = (
+                    baseline is not None
+                    and pitch_smooth is not None
+                    and (baseline - pitch_smooth) > config.PITCH_THRESHOLD_DEG
+                )
+                if head_down:
                     # P0-1：用真实经过的秒数，15fps 下要满 2 秒 = 30 帧，旧的 20 帧只有 1.33 秒
                     if self._head_down_since is None:
                         self._head_down_since = now

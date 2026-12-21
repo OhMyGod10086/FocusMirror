@@ -21,7 +21,9 @@ EAR_THRESHOLD = 0.25          # EAR 低于此值视为闭眼（实测睁眼≈0.
 EAR_USE_3D = True             # 用 MediaPipe 的 z 坐标算 3D 距离，歪头时 EAR 更稳
 EAR_CONSEC_FRAMES = 1         # 连续 N 帧闭眼进入"闭眼态"；自然眨眼仅 100-150ms，不能用 3
 EAR_BLINK_COOLDOWN_SEC = 0.35 # 两次眨眼最小间隔，挡掉单帧抖动被数成两次（配合 3 帧中值）
-PITCH_THRESHOLD_DEG = 20.0    # 头部 pitch 超过此角度视为低头
+PITCH_THRESHOLD_DEG = 20.0    # 相对"正常坐姿基线"低头超过此角度视为低头（不是绝对角度）
+PITCH_BASELINE_FRAMES = 30    # 取前 N 帧 pitch 作为个人基线（约 2 秒，适配摄像头装高装低）
+PITCH_BASELINE_QUANTILE = 0.75 # 基线上四分位（偏抬头），抗开局低头污染
 HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
 AWAY_CONFIDENCE = 0.5         # 姿态关键点平均可见度低于此值视为离座（旧版定义了却从未使用）
 AWAY_CONSEC_SEC = 1.5         # 连续低置信度持续秒数（防抖，替代旧 AWAY_CONSEC_FRAMES=15@10fps）
