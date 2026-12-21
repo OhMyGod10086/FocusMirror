@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import config
-from algorithm.detector import _ear, LEFT_EYE
+from algorithm.detector import _ear, LEFT_EYE, RIGHT_EYE, FrameDetector
 from algorithm.focus_score import FocusScorer
 
 
@@ -47,6 +47,59 @@ class TestEar(unittest.TestCase):
     def test_zero_denominator_safe(self):
         lm = [FakeLM(0.5, 0.5) for _ in range(468)]
         self.assertEqual(_ear(lm, LEFT_EYE), 0.0)
+
+
+class FakeLandmarker:
+    """假 MediaPipe landmarker，喂给 FrameDetector 跑完整 process 流程。"""
+
+    def __init__(self, landmarks=None):
+        self._landmarks = landmarks
+
+    def detect(self, image):
+        class Res:
+            pass
+
+        res = Res()
+        res.face_landmarks = [self._landmarks] if self._landmarks is not None else []
+        res.pose_landmarks = [object()]  # 默认有人在座
+        return res
+
+
+class TestFrameDetectorProcess(unittest.TestCase):
+    """回归测试：process()/calibrate_ear() 必须调用模块级 _ear，不能用 self._ear。
+
+    这个 bug 曾导致真实运行时每帧抛 AttributeError、分数恒为 100，
+    而只测 _ear 函数的单元测试抓不到。
+    """
+
+    def test_process_with_face_computes_ear(self):
+        det = FrameDetector(
+            FakeLandmarker(make_eye_landmarks(0.04)),
+            FakeLandmarker(),
+            reading_mode=False,
+            threshold_ear=config.EAR_THRESHOLD,
+        )
+        # 用假 BGR 帧；_to_image 走 cv2.cvtColor，需要真实 ndarray
+        import numpy as np
+
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        result = det.process(frame)
+        self.assertIsNotNone(result["ear"], "process 应算出 EAR，而不是抛 self._ear 异常")
+        self.assertGreater(result["ear"], 0)
+
+    def test_calibrate_ear_uses_module_level_fn(self):
+        det = FrameDetector(
+            FakeLandmarker(make_eye_landmarks(0.04)),
+            FakeLandmarker(),
+            reading_mode=False,
+            threshold_ear=config.EAR_THRESHOLD,
+        )
+        import numpy as np
+
+        frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        ear = det.calibrate_ear("open", frame)
+        self.assertIsNotNone(ear, "calibrate_ear 应返回 EAR，而不是抛 self._ear 异常")
+        self.assertGreater(ear, 0)
 
 
 class TestFocusScorer(unittest.TestCase):

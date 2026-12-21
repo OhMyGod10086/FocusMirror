@@ -123,7 +123,7 @@ class FrameDetector:
         if not face:
             return None
         lm = face[0]
-        ear = (self._ear(lm, LEFT_EYE) + self._ear(lm, RIGHT_EYE)) / 2.0
+        ear = (_ear(lm, LEFT_EYE) + _ear(lm, RIGHT_EYE)) / 2.0
         self._ear_history.append((phase, ear))
         return ear
 
@@ -182,7 +182,7 @@ class FrameDetector:
         if face:
             result["face_present"] = True
             lm = face[0]
-            ear = (self._ear(lm, LEFT_EYE) + self._ear(lm, RIGHT_EYE)) / 2.0
+            ear = (_ear(lm, LEFT_EYE) + _ear(lm, RIGHT_EYE)) / 2.0
             result["ear"] = ear
             if ear < self.threshold_ear:
                 self._eye_closed_frames += 1
