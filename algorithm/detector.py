@@ -233,12 +233,14 @@ class FrameDetector:
         self._camera_matrix = None
         self._dist_coeff = None
         # 低头基线：摄像头装得高时正常坐姿是仰视（pitch 可能是 -31°），
-        # 用绝对阈值永远达不到。开会话头 N 帧取中位数当个人基线，之后判定"相对基线下降"。
+        # 用绝对阈值永远达不到。取个人正常坐姿作基线，判定"相对基线下降"。
+        # 关键：基线必须滚动自适应，不能采一次就锁死——否则换坐姿/换时间点后
+        # 基线失配，正常坐姿会被持续误判为低头（实测曾一会话误记 43 次）。
         self._pitch_baseline = None
-        self._pitch_baseline_samples = []
+        self._pitch_baseline_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
         # 姿态降级基线：低头时脸朝下会跟丢，用姿态关键点的低头几何量兜底。
         self._head_drop_baseline = None
-        self._head_drop_samples = []
+        self._head_drop_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
@@ -254,32 +256,34 @@ class FrameDetector:
         self._head_drop_samples = []
 
     def _update_head_drop_baseline(self, ratio):
-        """姿态低头几何量的个人基线，采够前 N 帧后取下四分位（偏抬头方向）。
+        """姿态低头几何量的个人基线，滚动自适应（不再一次锁死）。
 
-        与 pitch 基线同理：正常坐姿 ratio 小、低头 ratio 大，取下四分位
-        可抗开局低头污染。样本未满返回 None（此时不做姿态低头判定）。
+        只用"明显不是低头"的帧（ratio < 绝对下限）更新基线，避免低头时
+        把基线本身拉高、导致回头后基线失配。下四分位抗偶发抖动。
+        样本未满返回 None（此时不做姿态低头判定）。
         """
-        if self._head_drop_baseline is not None:
+        if ratio is None:
             return self._head_drop_baseline
-        if ratio is None or len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
-            return self._head_drop_baseline
-        self._head_drop_samples.append(ratio)
+        # 只在此刻明显不是低头时，才把该帧纳入基线样本
+        if ratio < config.HEAD_DROP_ABS_MIN:
+            self._head_drop_samples.append(ratio)
         if len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
             self._head_drop_baseline = _quantile(self._head_drop_samples, config.HEAD_DROP_BASELINE_QUANTILE)
         return self._head_drop_baseline
 
     def _update_pitch_baseline(self, pitch):
-        """采够前 N 帧 pitch 后取上四分位作为"正常坐姿"基线。
+        """滚动自适应的"正常坐姿"pitch 基线，取上四分位（偏抬头方向）。
 
-        取上四分位（偏抬头方向）而非中位数：开局若混进几帧低头，
-        中位数会被拉低导致基线偏低、后续低头判定失灵；上四分位抗这种污染。
-        返回当前基线（样本未满时为 None，此时不做低头判定）。
+        关键：基线必须持续跟随正常坐姿，不能采一次锁死——否则换坐姿后
+        基线失配、正常坐姿被长期误判低头（实测曾一会话误记 43 次）。
+        只用未低头帧更新（pitch 未明显低于当前基线），避免低头污染基线。
         """
-        if self._pitch_baseline is not None:
+        if pitch is None:
             return self._pitch_baseline
-        if pitch is None or len(self._pitch_baseline_samples) >= config.PITCH_BASELINE_FRAMES:
-            return self._pitch_baseline
-        self._pitch_baseline_samples.append(pitch)
+        # 已有基线时，只纳入"未明显低头"的帧；开局基线未建立时先正常采样
+        if (self._pitch_baseline is None
+                or (self._pitch_baseline - pitch) <= config.PITCH_THRESHOLD_DEG):
+            self._pitch_baseline_samples.append(pitch)
         if len(self._pitch_baseline_samples) >= config.PITCH_BASELINE_FRAMES:
             self._pitch_baseline = _quantile(self._pitch_baseline_samples, config.PITCH_BASELINE_QUANTILE)
         return self._pitch_baseline
@@ -399,10 +403,15 @@ class FrameDetector:
                     head_down = True
 
             # 通道 B：姿态几何（脸跟丢时兜底；正常坐姿期间也在采基线）
+            # 双条件防误触发：必须同时满足
+            #   1) 绝对下限 ratio > HEAD_DROP_ABS_MIN（正常坐姿 0.41~0.47 永远够不到）
+            #   2) 相对基线 ratio - baseline > HEAD_DROP_RATIO_THRESHOLD
+            # 只靠相对基线会被"基线失配 + 坐姿变化"坑（曾误触发 43 次）。
             if body:
                 ratio = _pose_head_drop_ratio(body)
                 drop_baseline = self._update_head_drop_baseline(ratio)
                 if (ratio is not None and drop_baseline is not None
+                        and ratio > config.HEAD_DROP_ABS_MIN
                         and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD):
                     head_down = True
 

@@ -442,5 +442,63 @@ class TestHeadDownPoseFallback(unittest.TestCase):
         self.assertIsNone(_pose_head_drop_ratio([]), "关键点不足应返回 None")
 
 
+class TestHeadDownFalsePositive(unittest.TestCase):
+    """回归：正常坐姿不能被误判为低头（用户实测一会话误记 43 次）。
+
+    根因两个：
+    1) 基线采一次就锁死，换坐姿/换时间点后失配；
+    2) 只看相对基线，没有绝对下限，正常波动也能超阈。
+
+    修法：基线滚动自适应 + 绝对下限 ratio>HEAD_DROP_ABS_MIN 双条件。
+    """
+
+    def setUp(self):
+        import numpy as np
+
+        self.frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.clock = FakeClock()
+
+    def _tick(self, det, pose, seconds, fps=15):
+        det.pose_det._pose_landmarks = pose
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            self.clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
+
+    def test_normal_ratio_wobble_no_false_positive(self):
+        """基线采自 0.35，之后在真实测得的 0.41~0.47 间波动，不该误判低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        events = []
+        for ratio in (0.41, 0.47, 0.42, 0.46, 0.45, 0.44):
+            events += self._tick(det, make_pose_landmarks(ratio), 0.5)
+        self.assertNotIn("head_down", events, "正常坐姿波动不能被误判低头")
+
+    def test_baseline_drift_adapts(self):
+        """基线锁定在 0.35 后，坐姿长期变为 0.45，基线应自适应跟上而非持续误判。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        old_baseline = det._head_drop_baseline
+        # 长期保持 0.45（正常坐姿，低于绝对下限），基线应滚动跟上
+        self._tick(det, make_pose_landmarks(0.45), 8.0)
+        self.assertGreater(det._head_drop_baseline, old_baseline, "基线应随正常坐姿上移")
+        events = self._tick(det, make_pose_landmarks(0.45), 3.0)
+        self.assertNotIn("head_down", events, "基线跟上后不该再误判")
+
+    def test_absolute_floor_blocks_false_positive(self):
+        """即使相对基线超标，ratio 未过绝对下限 0.58 也不判低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        # 人为把基线压到很低（模拟极端失配），ratio=0.50 相对超标但未过绝对下限
+        det._head_drop_baseline = 0.20
+        det._head_drop_samples.extend([0.20] * config.PITCH_BASELINE_FRAMES)
+        events = self._tick(det, make_pose_landmarks(0.50), 3.0)
+        self.assertNotIn("head_down", events, "ratio 未过绝对下限，必须守门")
+        # 真低头 ratio=0.80 仍能触发
+        with patch("algorithm.detector._head_pitch", return_value=None):
+            events = self._tick(det, make_pose_landmarks(0.80), 3.0)
+        self.assertIn("head_down", events, "真低头必须仍能触发")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
