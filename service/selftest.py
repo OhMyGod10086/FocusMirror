@@ -63,13 +63,16 @@ def run_core_tests() -> list[tuple[str, bool, str]]:
             cfg = load_config({"data_dir": tmp, "db_path": f"{tmp}/fm.db", "score_series_dir": f"{tmp}/scores"})
             db = Database(cfg)
             db.init_db()
-            with sqlite3.connect(str(cfg.db_path)) as conn:
+            conn = sqlite3.connect(str(cfg.db_path))
+            try:
                 tables = {
                     r[0]
                     for r in conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                     ).fetchall()
                 }
+            finally:
+                conn.close()
             assert tables == {"sessions", "events"}, f"意外表集合: {tables}"
 
             sid = db.create_session("2026-12-21T09:00:00", 25)
