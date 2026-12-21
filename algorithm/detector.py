@@ -121,6 +121,41 @@ def _head_pitch(face_landmarks, image_w, image_h, camera_matrix=None, dist_coeff
         return None
 
 
+# 姿态关键点索引（MediaPipe Pose：0 鼻、7 左耳、8 右耳）。
+# 低头时脸朝下，FaceLandmarker 常跟丢，但姿态点仍稳定可见——用它们做低头降级通道。
+POSE_NOSE, POSE_EAR_L, POSE_EAR_R = 0, 7, 8
+
+
+def _unwrap_pose(body):
+    """兼容两种姿态结构：新版 MediaPipe 返回 [[lm,...]]（按人分组），
+    单测的 FakeLandmarker 直接返回 [lm,...]。统一摊平成单个人的关键点列表。"""
+    if not body:
+        return None
+    first = body[0]
+    # 双层：body[0] 仍是一个 list（含多个 landmark）
+    if isinstance(first, (list, tuple)):
+        return first
+    return body
+
+
+def _pose_head_drop_ratio(body):
+    """低头几何量：(鼻尖y - 双耳中点y) / 耳距。
+
+    低头时鼻尖相对双耳下沉，比值增大；除以耳距消除\"离摄像头远近\"的影响。
+    实测正常坐姿≈0.35、低头≈0.80，与人在画面里的绝对位置无关。
+    关键点不足或耳距过小返回 None。
+    """
+    body = _unwrap_pose(body)
+    if not body or len(body) <= max(POSE_NOSE, POSE_EAR_L, POSE_EAR_R):
+        return None
+    nose, ear_l, ear_r = body[POSE_NOSE], body[POSE_EAR_L], body[POSE_EAR_R]
+    ear_span = abs(getattr(ear_l, "x", 0.0) - getattr(ear_r, "x", 0.0))
+    if ear_span < 1e-6:
+        return None
+    ear_mid_y = (getattr(ear_l, "y", 0.0) + getattr(ear_r, "y", 0.0)) / 2.0
+    return (getattr(nose, "y", 0.0) - ear_mid_y) / ear_span
+
+
 # 躯干关键点：11/12 肩、23/24 髋。只取身体主体判断可见度，
 # 手脚被桌子挡住是正常现象，不该当成离座。
 TORSO_INDICES = (11, 12, 23, 24)
@@ -132,6 +167,7 @@ def _pose_visibility(body):
     没有 visibility 字段的 landmarker（如单测里的 FakeLandmarker）降级为 1.0，
     维持旧行为"有点即算在座"，不让测试环境误判离座。
     """
+    body = _unwrap_pose(body)
     if not body:
         return 0.0
     candidates = [body[i] for i in TORSO_INDICES if i < len(body)]
@@ -200,6 +236,9 @@ class FrameDetector:
         # 用绝对阈值永远达不到。开会话头 N 帧取中位数当个人基线，之后判定"相对基线下降"。
         self._pitch_baseline = None
         self._pitch_baseline_samples = []
+        # 姿态降级基线：低头时脸朝下会跟丢，用姿态关键点的低头几何量兜底。
+        self._head_drop_baseline = None
+        self._head_drop_samples = []
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
@@ -211,6 +250,23 @@ class FrameDetector:
         """新会话开始时清空基线，重新采前 N 帧。"""
         self._pitch_baseline = None
         self._pitch_baseline_samples = []
+        self._head_drop_baseline = None
+        self._head_drop_samples = []
+
+    def _update_head_drop_baseline(self, ratio):
+        """姿态低头几何量的个人基线，采够前 N 帧后取下四分位（偏抬头方向）。
+
+        与 pitch 基线同理：正常坐姿 ratio 小、低头 ratio 大，取下四分位
+        可抗开局低头污染。样本未满返回 None（此时不做姿态低头判定）。
+        """
+        if self._head_drop_baseline is not None:
+            return self._head_drop_baseline
+        if ratio is None or len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
+            return self._head_drop_baseline
+        self._head_drop_samples.append(ratio)
+        if len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
+            self._head_drop_baseline = _quantile(self._head_drop_samples, config.HEAD_DROP_BASELINE_QUANTILE)
+        return self._head_drop_baseline
 
     def _update_pitch_baseline(self, pitch):
         """采够前 N 帧 pitch 后取上四分位作为"正常坐姿"基线。
@@ -297,7 +353,7 @@ class FrameDetector:
             self._reset_temporal_state()
             return result
 
-        # ---- 眨眼判定 ----
+        # ---- 眨眼判定（依赖人脸）----
         if face:
             result["face_present"] = True
             lm = face[0]
@@ -315,38 +371,51 @@ class FrameDetector:
                         self._last_blink_mono = now
                         result["event"] = "blink"
                 self._eye_closed_frames = 0
+        else:
+            # 脸丢了只清眨眼短时状态，别动低头计时——低头判定改由姿态通道接管。
+            self._eye_closed_frames = 0
+            self._ear_window.clear()
 
-            # ---- 低头判定（阅读模式下关闭）----
-            # 修复：翻转 y 后 pitch 正向=抬头、负向=低头（见 FACE_3D_POINTS 注释）。
-            # 且用"相对个人基线下降"判定，摄像头装高（正常坐姿仰视 -31°）也能用。
-            if not self.reading_mode:
+        # ---- 低头判定（双通道：人脸 pitch 优先，姿态几何兜底）----
+        # 根因修复：低头时脸朝下，FaceLandmarker 常跟丢（pitch=None），
+        # 若只在 face 分支里判低头，就永远触发不了。姿态关键点此时仍稳定可见，
+        # 因此新增姿态几何通道；两条通道在正常坐姿期间各自采好基线，任一判定低头即可。
+        if not self.reading_mode:
+            head_down = False
+
+            # 通道 A：人脸 pitch（脸可见时精度高）
+            if face:
                 pitch = _head_pitch(lm, w, h, self._camera_matrix, self._dist_coeff)
                 result["pitch"] = pitch
-                baseline = self._update_pitch_baseline(pitch)
+                pitch_baseline = self._update_pitch_baseline(pitch)
                 # P1-3：pitch 也取 3 帧中值，单帧姿态抖动不会误开始计时
                 if pitch is not None:
                     self._pitch_window.append(pitch)
                     pitch_smooth = _quantile(self._pitch_window, 0.5)
                 else:
                     pitch_smooth = None
-                # 基线未采满（开局 ~2 秒）不做判定，避免误触发
-                head_down = (
-                    baseline is not None
-                    and pitch_smooth is not None
-                    and (baseline - pitch_smooth) > config.PITCH_THRESHOLD_DEG
-                )
-                if head_down:
-                    # P0-1：用真实经过的秒数，15fps 下要满 2 秒 = 30 帧，旧的 20 帧只有 1.33 秒
-                    if self._head_down_since is None:
-                        self._head_down_since = now
-                    if now - self._head_down_since >= config.HEAD_DOWN_SEC:
-                        if result["event"] is None:
-                            result["event"] = "head_down"
-                else:
-                    self._head_down_since = None
-                    self._pitch_window.clear()
-        else:
-            self._reset_temporal_state()
+                if (pitch_baseline is not None and pitch_smooth is not None
+                        and (pitch_baseline - pitch_smooth) > config.PITCH_THRESHOLD_DEG):
+                    head_down = True
+
+            # 通道 B：姿态几何（脸跟丢时兜底；正常坐姿期间也在采基线）
+            if body:
+                ratio = _pose_head_drop_ratio(body)
+                drop_baseline = self._update_head_drop_baseline(ratio)
+                if (ratio is not None and drop_baseline is not None
+                        and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD):
+                    head_down = True
+
+            # 统一计时：任一通道判定低头即开始计时，满 HEAD_DOWN_SEC 秒才触发
+            if head_down:
+                if self._head_down_since is None:
+                    self._head_down_since = now
+                if now - self._head_down_since >= config.HEAD_DOWN_SEC:
+                    if result["event"] is None:
+                        result["event"] = "head_down"
+            else:
+                self._head_down_since = None
+                self._pitch_window.clear()
 
         return result
 

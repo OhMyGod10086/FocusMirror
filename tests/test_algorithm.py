@@ -372,5 +372,75 @@ class TestEar3DAndCalibration(unittest.TestCase):
         self.assertIsNotNone(det.finish_calibration())
 
 
+def make_pose_landmarks(nose_drop_ratio):
+    """造姿态关键点：耳距固定 0.15，nose 相对耳中点的下沉量由 ratio 决定。
+
+    其余点 visibility=1（在座），长度覆盖到 24（_pose_visibility 读 23/24）。
+    """
+    body = [FakeLM(0.5, 0.5, visibility=1.0) for _ in range(25)]
+    ear_mid_y = 0.5
+    ear_span = 0.15
+    body[7] = FakeLM(0.5 - ear_span / 2, ear_mid_y, visibility=1.0)   # 左耳
+    body[8] = FakeLM(0.5 + ear_span / 2, ear_mid_y, visibility=1.0)   # 右耳
+    body[0] = FakeLM(0.5, ear_mid_y + ear_span * nose_drop_ratio, visibility=1.0)  # 鼻
+    return body
+
+
+class TestHeadDownPoseFallback(unittest.TestCase):
+    """回归：低头时脸朝下会跟丢，姿态通道必须能独立触发低头。
+
+    这是用户实测 bug：低头画面显示 Status:normal / EAR:--，低头事件从不触发。
+    根因是低头判定完全写在 face 分支里，脸一丢 pitch=None 就跳过。
+    """
+
+    def setUp(self):
+        import numpy as np
+
+        self.frame = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.clock = FakeClock()
+
+    def _tick(self, det, pose, seconds, fps=15):
+        det.pose_det._pose_landmarks = pose
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            self.clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
+
+    def test_head_down_without_face_via_pose(self):
+        """脸全程跟丢（face=None），仅靠姿态关键点也能判出低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        # 正常坐姿 ratio≈0.35，采满基线
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        # 低头 ratio≈0.80（相对基线 +0.45 > 阈值 0.18）
+        with patch("algorithm.detector._head_pitch", return_value=None):
+            first = self._tick(det, make_pose_landmarks(0.80), 1.0)
+            self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
+            second = self._tick(det, make_pose_landmarks(0.80), 1.2)
+            self.assertIn("head_down", second, "脸丢了也必须靠姿态通道触发低头")
+
+    def test_normal_posture_no_false_head_down(self):
+        """正常坐姿（ratio 稳定在基线附近）不该误判低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        events = self._tick(det, make_pose_landmarks(0.35), 4.0)
+        self.assertNotIn("head_down", events)
+
+    def test_head_down_resets_when_sitting_up_without_face(self):
+        """脸跟丢时，坐直后低头计时同样要清零。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        self._tick(det, make_pose_landmarks(0.80), 1.5)   # 低头未触发
+        self._tick(det, make_pose_landmarks(0.35), 0.5)   # 坐直，清零
+        again = self._tick(det, make_pose_landmarks(0.80), 1.0)
+        self.assertNotIn("head_down", again, "坐直后须重新计时满 2 秒")
+
+    def test_pose_ratio_helper(self):
+        from algorithm.detector import _pose_head_drop_ratio
+
+        self.assertAlmostEqual(_pose_head_drop_ratio(make_pose_landmarks(0.35)), 0.35, places=3)
+        self.assertAlmostEqual(_pose_head_drop_ratio(make_pose_landmarks(0.80)), 0.80, places=3)
+        self.assertIsNone(_pose_head_drop_ratio([]), "关键点不足应返回 None")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

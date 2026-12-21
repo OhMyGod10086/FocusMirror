@@ -24,6 +24,10 @@ EAR_BLINK_COOLDOWN_SEC = 0.35 # 两次眨眼最小间隔，挡掉单帧抖动被
 PITCH_THRESHOLD_DEG = 20.0    # 相对"正常坐姿基线"低头超过此角度视为低头（不是绝对角度）
 PITCH_BASELINE_FRAMES = 30    # 取前 N 帧 pitch 作为个人基线（约 2 秒，适配摄像头装高装低）
 PITCH_BASELINE_QUANTILE = 0.75 # 基线上四分位（偏抬头），抗开局低头污染
+# 姿态降级通道：低头时脸朝下，FaceLandmarker 常跟丢（pitch=None），但姿态关键点仍稳定可见。
+# 用 (鼻尖y - 双耳中点y)/耳距 作低头指标：实测正常坐姿≈0.35、低头≈0.80，与画面位置无关。
+HEAD_DROP_RATIO_THRESHOLD = 0.18  # 相对坐姿基线增大超过此值视为低头（覆盖中轻度低头）
+HEAD_DROP_BASELINE_QUANTILE = 0.25 # 基线下四分位（偏抬头），抗开局低头污染
 HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
 AWAY_CONFIDENCE = 0.5         # 姿态关键点平均可见度低于此值视为离座（旧版定义了却从未使用）
 AWAY_CONSEC_SEC = 1.5         # 连续低置信度持续秒数（防抖，替代旧 AWAY_CONSEC_FRAMES=15@10fps）
