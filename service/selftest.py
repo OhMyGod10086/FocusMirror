@@ -22,7 +22,13 @@ from typing import Any, Callable
 
 from algorithm.focus_score import FocusScorer
 from config import MAX_DURATION_MIN, load_config
-from service.algorithm_adapter import FrameDetectorBridge, build_adapter_from_module, normalize_result
+from service.algorithm_adapter import (
+    AlgorithmAdapter,
+    FrameDetectorBridge,
+    NormalizedResult,
+    build_adapter_from_module,
+    normalize_result,
+)
 from service.db import Database
 from service.event_bus import SSE_REQUIRED_KEYS, EventBus, format_sse_message, validate_sse_payload
 from service.session import NoActiveSessionError, SessionService
@@ -276,6 +282,17 @@ def run_core_tests() -> list[tuple[str, bool, str]]:
 
         r3 = normalize_result({"focus_score": 77, "event": "sleepy", "ear": 0.22})
         assert r3.event is None and r3.focus_score == 77
+
+        # 回归：底层已返回 NormalizedResult 时，AlgorithmAdapter 不得二次包装，
+        # 否则 ear/event/score 会被 normalize_result 当成非法输入全部回退成默认值。
+        def returning_normalized(frame, state=None):
+            return NormalizedResult(focus_score=88, event="blink", ear=0.33, value=0.33)
+
+        a = AlgorithmAdapter(returning_normalized, name="normalized", is_mock=False)
+        r4 = a.analyze(None, {})
+        assert r4.focus_score == 88 and r4.event == "blink" and abs(r4.ear - 0.33) < 1e-6, (
+            "AlgorithmAdapter 不应二次包装 NormalizedResult，实际: %r" % (r4,)
+        )
 
     def test_event_bus_and_worker_mock() -> None:
         bus = EventBus(max_queue_size=2)
