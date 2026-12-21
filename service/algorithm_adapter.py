@@ -74,6 +74,10 @@ class AlgorithmAdapter:
             raw = self._fn(frame, state or {})
         else:
             raw = self._fn(frame)
+        # 底层（如 FrameDetectorBridge）可能已返回规范化结果，直接透传，
+        # 避免二次 normalize_result 把 ear/event/score 全部回退成默认值。
+        if isinstance(raw, NormalizedResult):
+            return raw
         return normalize_result(raw, fallback_score=int((state or {}).get("focus_score", 100)))
 
     def reset(self) -> None:
