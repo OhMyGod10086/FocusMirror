@@ -241,6 +241,11 @@ class FrameDetector:
         # 姿态降级基线：低头时脸朝下会跟丢，用姿态关键点的低头几何量兜底。
         self._head_drop_baseline = None
         self._head_drop_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
+        # 低头状态锁存：一次低头只上报一次 event。
+        # 用户实测低头一次却记 3 次（间隔 4~6 秒）——姿态 ratio 在阈值附近抖动，
+        # event 在 head_down/None 间跳变，下游去重状态被 None 重置后重复计数。
+        self._head_down_latched = False   # 当前是否处于"已确认低头"状态（带滞后）
+        self._head_down_reported = False  # 本次低头是否已上报过（抬头后才解锁）
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
@@ -254,6 +259,8 @@ class FrameDetector:
         self._pitch_baseline_samples = []
         self._head_drop_baseline = None
         self._head_drop_samples = []
+        self._head_down_latched = False
+        self._head_down_reported = False
 
     def _update_head_drop_baseline(self, ratio):
         """姿态低头几何量的个人基线，滚动自适应（不再一次锁死）。
@@ -399,27 +406,38 @@ class FrameDetector:
                     self._pitch_window.append(pitch)
                     self._update_pitch_baseline(pitch)  # 保留基线供实验报告/调试观察
 
-            # 通道 B：姿态几何 —— 唯一低头判据
-            # 双条件防误触发：必须同时满足
-            #   1) 绝对下限 ratio > HEAD_DROP_ABS_MIN（正常坐姿 0.41~0.47 永远够不到）
-            #   2) 相对基线 ratio - baseline > HEAD_DROP_RATIO_THRESHOLD
+            # 通道 B：姿态几何 —— 唯一低头判据，带滞后锁存（施密特触发器）
+            # 进入低头：ratio > ABS_MIN(0.58) 且 ratio - baseline > 阈值
+            # 退出低头：ratio < EXIT_MIN(0.52) 才算真正抬头
+            # 中间 0.52~0.58 是滞后带：抖动在此区间不会反复进出，杜绝一次低头记多次。
             if body:
                 ratio = _pose_head_drop_ratio(body)
                 drop_baseline = self._update_head_drop_baseline(ratio)
-                if (ratio is not None and drop_baseline is not None
-                        and ratio > config.HEAD_DROP_ABS_MIN
-                        and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD):
-                    head_down = True
+                if ratio is not None and drop_baseline is not None:
+                    enter_down = (ratio > config.HEAD_DROP_ABS_MIN
+                                  and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD)
+                    if enter_down:
+                        self._head_down_latched = True
+                    elif ratio < config.HEAD_DROP_EXIT_MIN:
+                        self._head_down_latched = False  # 真正抬头才解锁
+            else:
+                # 姿态整段丢失（离座）时解锁，避免回来后沿用旧低头态
+                self._head_down_latched = False
 
-            # 计时：姿态判定低头满 HEAD_DOWN_SEC 秒才触发一次
+            head_down = self._head_down_latched
+
+            # 计时：确认低头满 HEAD_DOWN_SEC 秒才上报，且同一次低头只上报一次
             if head_down:
                 if self._head_down_since is None:
                     self._head_down_since = now
-                if now - self._head_down_since >= config.HEAD_DOWN_SEC:
+                if (now - self._head_down_since >= config.HEAD_DOWN_SEC
+                        and not self._head_down_reported):
                     if result["event"] is None:
                         result["event"] = "head_down"
+                        self._head_down_reported = True
             else:
                 self._head_down_since = None
+                self._head_down_reported = False  # 抬头后允许下次低头重新上报
                 self._pitch_window.clear()
 
         return result
@@ -430,6 +448,8 @@ class FrameDetector:
         self._head_down_since = None
         self._ear_window.clear()
         self._pitch_window.clear()
+        self._head_down_latched = False
+        self._head_down_reported = False
 
 
 def draw_overlay(frame, result, landmarks=None):
