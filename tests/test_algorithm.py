@@ -176,45 +176,51 @@ class TestTimeBasedJudgement(unittest.TestCase):
             events.append(det.process(self.frame)["event"])
         return events
 
-    def test_head_down_relative_to_baseline_needs_full_two_seconds(self):
-        """低头 = 相对个人基线下降超过阈值，且要满 2 秒。
+    def _tick_pose(self, det, clock, ratio, seconds, fps=15):
+        """按给定姿态 ratio 连续喂帧（低头判据已改为只认姿态通道）。"""
+        det.pose_det._pose_landmarks = make_pose_landmarks(ratio)
+        events = []
+        for _ in range(max(1, int(round(seconds * fps)))):
+            clock.advance(1.0 / fps)
+            events.append(det.process(self.frame)["event"])
+        return events
 
-        摄像头装高时正常坐姿 pitch 是负的（仰视），绝对阈值永远达不到——
-        这个 bug 曾导致低头事件从头到尾不触发。
+    def test_head_down_relative_to_baseline_needs_full_two_seconds(self):
+        """低头 = 姿态 ratio 相对个人基线升高且过绝对下限，且要满 2 秒。"""
+        clock = FakeClock()
+        det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
+        # 前 30 帧正常坐姿：ratio=0.35，建立基线
+        warmup = self._tick_pose(det, clock, 0.35, config.PITCH_BASELINE_FRAMES / 15.0)
+        self.assertNotIn("head_down", warmup, "基线采样期不该触发")
+        # 低头：ratio 升到 0.80（相对基线 +0.45，且 >绝对下限 0.58）
+        first = self._tick_pose(det, clock, 0.80, 1.0)
+        self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
+        second = self._tick_pose(det, clock, 0.80, 1.2)
+        self.assertIn("head_down", second)
+
+    def test_big_pitch_swing_with_normal_pose_is_not_head_down(self):
+        """核心回归：pitch 大幅波动（实测正常坐姿 -21~-46°）但姿态正常，绝不触发低头。
+
+        用户实测一会话误记 43 次，那 43 条 value 全是 -21~-46° 的 pitch，
+        根因就是旧逻辑让无守门的 pitch 通道独立触发。现在 pitch 只显示不判低头。
         """
         clock = FakeClock()
         det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
-        # 前 30 帧正常坐姿：pitch=-31°（仰视），建立基线
-        with patch("algorithm.detector._head_pitch", return_value=-31.0):
-            warmup = self._tick(det, clock, config.PITCH_BASELINE_FRAMES / 15.0)
-            self.assertNotIn("head_down", warmup, "基线采样期不该触发")
-        # 低头：pitch 从 -31° 降到 -55°（下降 24° > 20° 阈值）
-        with patch("algorithm.detector._head_pitch", return_value=-55.0):
-            first = self._tick(det, clock, 1.0)
-            self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
-            second = self._tick(det, clock, 1.2)
-            self.assertIn("head_down", second)
-
-    def test_absolute_pitch_below_threshold_is_not_head_down(self):
-        """回归：正对仰视 pitch=-31°（绝对值 >20°）不能被误判成低头。"""
-        clock = FakeClock()
-        det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
-        with patch("algorithm.detector._head_pitch", return_value=-31.0):
-            events = self._tick(det, clock, 4.0)
-            self.assertNotIn("head_down", events)
+        self._tick_pose(det, clock, 0.35, config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        for fake_pitch in (-21.0, -46.0, -33.0, -40.0):
+            with patch("algorithm.detector._head_pitch", return_value=fake_pitch):
+                events = self._tick_pose(det, clock, 0.35, 1.2)  # 姿态始终正常
+                self.assertNotIn("head_down", events,
+                                 f"pitch={fake_pitch} 大幅波动但姿态正常，不该触发低头")
 
     def test_head_down_resets_when_looking_up(self):
         clock = FakeClock()
         det = FrameDetector(FakeLandmarker(self.open_lm), FakeLandmarker(), clock=clock)
-        with patch("algorithm.detector._head_pitch", return_value=-31.0):
-            self._tick(det, clock, config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
-        with patch("algorithm.detector._head_pitch", return_value=-55.0):
-            self._tick(det, clock, 1.5)  # 低头 1.5 秒，未触发
-        with patch("algorithm.detector._head_pitch", return_value=-31.0):
-            self._tick(det, clock, 0.5)  # 抬头，计时清零
-        with patch("algorithm.detector._head_pitch", return_value=-55.0):
-            again = self._tick(det, clock, 1.0)
-            self.assertNotIn("head_down", again, "抬头后必须重新计时满 2 秒")
+        self._tick_pose(det, clock, 0.35, config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        self._tick_pose(det, clock, 0.80, 1.5)  # 低头 1.5 秒，未触发
+        self._tick_pose(det, clock, 0.35, 0.5)  # 抬头，计时清零
+        again = self._tick_pose(det, clock, 0.80, 1.0)
+        self.assertNotIn("head_down", again, "抬头后必须重新计时满 2 秒")
 
     def test_low_visibility_away_only_after_duration(self):
         clock = FakeClock()
