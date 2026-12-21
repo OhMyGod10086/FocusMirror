@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FocusMirror 专注镜 · 后端测试页</title>
+  <link rel="stylesheet" href="/demo/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <circle cx="14" cy="14" r="10.5" stroke="currentColor" stroke-width="2.2" />
+            <circle cx="14" cy="14" r="4.5" fill="currentColor" opacity="0.22" />
+            <circle cx="14" cy="14" r="2.2" fill="currentColor" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">FocusMirror <span class="brand-sub">专注镜</span></div>
+          <div class="brand-desc">调试用页面（不影响 static/）</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="conn-pills">
+          <span class="pill" id="streamPill"><i class="dot"></i>视频流</span>
+          <span class="pill" id="ssePill"><i class="dot"></i>事件流</span>
+        </div>
+
+        <div class="segmented" role="group" aria-label="模式切换">
+          <button type="button" class="seg-btn is-active" data-mode="normal" id="modeNormalBtn">常规模式</button>
+          <button type="button" class="seg-btn" data-mode="reading" id="modeReadingBtn">阅读模式</button>
+        </div>
+
+        <button type="button" class="icon-btn" id="soundToggleBtn" title="开关温柔提示音">
+          提示音：<span id="soundStateText">关</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 温柔提示横幅 -->
+    <div class="notice-bar" id="noticeBar" role="status" aria-live="polite" hidden>
+      <span class="notice-dot" id="noticeDot"></span>
+      <span id="noticeText"></span>
+    </div>
+
+    <!-- 主工作区 -->
+    <main class="main-grid">
+      <!-- 左侧：实时画面 + 校准 -->
+      <section class="card video-card">
+        <div class="card-head">
+          <div>
+            <h2>实时视频流</h2>
+            <p class="card-sub">接入 <code>GET /api/stream</code>（MJPEG）</p>
+          </div>
+          <span class="badge badge-neutral" id="eventBadge">状态正常</span>
+        </div>
+
+        <div class="video-frame">
+          <img id="videoFeed" src="/api/stream" alt="FocusMirror 实时摄像头画面" />
+          <div class="video-overlay-top">
+            <span class="overlay-chip" id="modeChip">常规模式</span>
+            <span class="overlay-chip overlay-muted" id="tsChip">--:--:--</span>
+          </div>
+        </div>
+
+        <div class="calibration-bar">
+          <div class="cal-info">
+            <div class="cal-title">个体 EAR 中值校准</div>
+            <div class="cal-desc">
+              当前阈值：<strong id="thresholdEarValue">未校准</strong>
+              <span class="cal-tip" id="calTip">各采 30 帧有效画面，减少误判</span>
+            </div>
+          </div>
+          <div class="cal-actions">
+            <button type="button" class="btn btn-secondary" id="calOpenBtn">睁眼校准</button>
+            <button type="button" class="btn btn-secondary" id="calCloseBtn">闭眼校准</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧：专注分仪表 + 倒计时 + 实时统计 -->
+      <section class="side-stack">
+        <div class="card focus-card">
+          <div class="card-head">
+            <div>
+              <h2>专注状态</h2>
+              <p class="card-sub">剩余时间完全由后端下发</p>
+            </div>
+            <span class="badge badge-neutral" id="sessionStatusBadge">待机中</span>
+          </div>
+
+          <div class="focus-hero">
+            <div class="ring-wrap">
+              <svg class="score-ring" viewBox="0 0 120 120" aria-hidden="true">
+                <circle class="ring-track" cx="60" cy="60" r="50" />
+                <circle class="ring-progress" id="scoreRingProgress" cx="60" cy="60" r="50" />
+              </svg>
+              <div class="ring-center">
+                <div class="score-number" id="focusScoreValue">--</div>
+                <div class="score-label">专注分</div>
+              </div>
+            </div>
+
+            <div class="timer-panel">
+              <div class="timer-label">后端剩余时间</div>
+              <div class="timer-value" id="remainingTimeValue">00:00</div>
+              <div class="duration-row">
+                <label for="durationSelect">时长</label>
+                <select id="durationSelect" class="select">
+                  <option value="1">1 分钟（联调）</option>
+                  <option value="5">5 分钟</option>
+                  <option value="15">15 分钟</option>
+                  <option value="25" selected>25 分钟</option>
+                  <option value="45">45 分钟</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="session-actions">
+            <button type="button" class="btn btn-primary btn-lg" id="startBtn">开始专注</button>
+            <button type="button" class="btn btn-danger btn-lg" id="stopBtn" disabled>结束并生成报告</button>
+          </div>
+        </div>
+
+        <div class="stats-grid">
+          <div class="card stat-card">
+            <div class="stat-label">眨眼提醒</div>
+            <div class="stat-value" id="blinkCount">0</div>
+            <div class="stat-hint">本次收到提醒的次数</div>
+          </div>
+          <div class="card stat-card">
+            <div class="stat-label">低头提示</div>
+            <div class="stat-value" id="headDownCount">0</div>
+            <div class="stat-hint" id="headDownHint">常规模式下温柔提示</div>
+          </div>
+          <div class="card stat-card">
+            <div class="stat-label">离座次数</div>
+            <div class="stat-value" id="awayCount">0</div>
+            <div class="stat-hint">离座时自动暂停走表</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 底部：历史会话 + 实时事件日志 -->
+    <section class="bottom-grid">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>历史会话</h2>
+            <p class="card-sub">来自 <code>GET /api/history</code>，点击查看专注报告</p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="refreshHistoryBtn">刷新</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>开始时间</th>
+                <th>时长</th>
+                <th>平均分</th>
+                <th>事件（眨/低/离）</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="historyBody">
+              <tr><td colspan="6" class="empty-cell">暂无会话记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>实时消息记录</h2>
+            <p class="card-sub">实时检验五字段格式（最近 15 条）</p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="clearLogBtn">清空</button>
+        </div>
+        <div class="event-log" id="eventLog">
+          <div class="empty-cell">等待 /api/events 推送...</div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer-note">
+      专注度分数是基于可见姿态的概率估计，而非对主观状态的判断；低头可能是看书，闭眼可能是思考，可通过“阅读模式”主动声明。
+    </footer>
+  </div>
+
+  <!-- 专注报告弹窗 -->
+  <div class="modal-backdrop" id="reportModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="reportTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="reportTitle">专注报告</h3>
+          <p class="card-sub" id="reportMeta">会话详情</p>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="exportReportBtn">导出 JSON</button>
+          <button type="button" class="btn btn-ghost" id="closeReportBtn">关闭</button>
+        </div>
+      </div>
+
+      <div class="report-summary" id="reportSummary"></div>
+
+      <div class="chart-box">
+        <div class="chart-title">专注分趋势曲线</div>
+        <canvas id="reportChart" width="760" height="220"></canvas>
+      </div>
+
+      <div class="report-events">
+        <div class="chart-title">关键事件记录</div>
+        <div id="reportEventsList" class="events-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/demo/app.js"></script>
+</body>
+</html>
