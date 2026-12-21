@@ -18,7 +18,7 @@ DB_PATH = BASE_DIR / "data" / "focusmirror.db"
 
 # ---- 检测阈值（经验参考值，联调后实测回填）----
 EAR_THRESHOLD = 0.25          # EAR 低于此值视为闭眼
-EAR_CONSEC_FRAMES = 3         # 连续 N 帧闭眼记一次眨眼
+EAR_CONSEC_FRAMES = 1         # 连续 N 帧闭眼记一次眨眼（15fps 下用 1 帧，自然眨眼仅 100-150ms）
 PITCH_THRESHOLD_DEG = 20.0    # 头部 pitch 超过此角度视为低头
 HEAD_DOWN_SEC = 2.0           # 低头持续 N 秒才算一次事件
 AWAY_CONFIDENCE = 0.5         # 姿态关键点置信度低于此值视为离座
