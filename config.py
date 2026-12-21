@@ -16,13 +16,19 @@ FACE_MODEL = MODEL_DIR / "face_landmarker.task"
 POSE_MODEL = MODEL_DIR / "pose_landmarker.task"
 DB_PATH = BASE_DIR / "data" / "focusmirror.db"
 
-# ---- 检测阈值（经验参考值，联调后实测回填）----
-EAR_THRESHOLD = 0.25          # EAR 低于此值视为闭眼
-EAR_CONSEC_FRAMES = 1         # 连续 N 帧闭眼记一次眨眼（15fps 下用 1 帧，自然眨眼仅 100-150ms）
+# ---- 检测阈值（12/21 实测回填；判定一律按"秒"，不再按帧数写死）----
+EAR_THRESHOLD = 0.25          # EAR 低于此值视为闭眼（实测睁眼≈0.36 / 闭眼≈0.22，实时≈0.47）
+EAR_USE_3D = True             # 用 MediaPipe 的 z 坐标算 3D 距离，歪头时 EAR 更稳
+EAR_CONSEC_FRAMES = 1         # 连续 N 帧闭眼进入"闭眼态"；自然眨眼仅 100-150ms，不能用 3
+EAR_BLINK_COOLDOWN_SEC = 0.35 # 两次眨眼最小间隔，挡掉单帧抖动被数成两次（配合 3 帧中值）
 PITCH_THRESHOLD_DEG = 20.0    # 头部 pitch 超过此角度视为低头
-HEAD_DOWN_SEC = 2.0           # 低头持续 N 秒才算一次事件
-AWAY_CONFIDENCE = 0.5         # 姿态关键点置信度低于此值视为离座
-AWAY_CONSEC_FRAMES = 15       # 连续 N 帧低置信度才判定离座（防抖）
+HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
+AWAY_CONFIDENCE = 0.5         # 姿态关键点平均可见度低于此值视为离座（旧版定义了却从未使用）
+AWAY_CONSEC_SEC = 1.5         # 连续低置信度持续秒数（防抖，替代旧 AWAY_CONSEC_FRAMES=15@10fps）
+# 兼容旧配置：下面两个常量只做保留，判定已改用上面的秒数版本
+AWAY_CONSEC_FRAMES = 15
+CALIBRATE_QUANTILE_LOW = 0.25  # 睁眼样本取下四分位：排除中途眨眼混进来的极低帧
+CALIBRATE_QUANTILE_HIGH = 0.75 # 闭眼样本取上四分位：排除没闭紧混进来的极高帧
 
 # ---- 评分权重 ----
 SCORE_BASE = 100.0

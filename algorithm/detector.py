@@ -10,10 +10,12 @@
 """
 
 import math
+import time
 from collections import deque
 
 import cv2
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
@@ -54,11 +56,19 @@ def build_detectors():
 
 
 def _ear(landmarks, indices):
-    """算单眼 EAR = (|p2-p6| + |p3-p5|) / (2*|p1-p4|)。"""
+    """算单眼 EAR = (|p2-p6| + |p3-p5|) / (2*|p1-p4|)。
+
+    P1-4：默认用 3D 欧氏距离（含 z 深度），歪头时 2D 投影失真会小很多。
+    没有 z 字段的旧版 landmarker 自动降级为 2D，测试用的 FakeLM 也能跑。
+    """
     pts = [landmarks[i] for i in indices]
     p1, p2, p3, p4, p5, p6 = pts
 
     def dist(a, b):
+        if config.EAR_USE_3D:
+            az = getattr(a, "z", 0.0) or 0.0
+            bz = getattr(b, "z", 0.0) or 0.0
+            return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (az - bz) ** 2)
         return math.hypot(a.x - b.x, a.y - b.y)
 
     denom = 2.0 * dist(p1, p4)
@@ -67,21 +77,31 @@ def _ear(landmarks, indices):
     return (dist(p2, p6) + dist(p3, p5)) / denom
 
 
-def _head_pitch(face_landmarks, image_w, image_h):
-    """用 solvePnP 求头部 pitch 角（度）。无法求解时返回 None。"""
+def build_camera_matrix(image_w, image_h):
+    """P2-5：相机矩阵只跟分辨率有关，构造一次后全程复用。"""
+    focal = float(image_w)
+    camera_matrix = np.array(
+        [[focal, 0, image_w / 2], [0, focal, image_h / 2], [0, 0, 1]],
+        dtype=np.float64,
+    )
+    dist_coeff = np.zeros((4, 1), dtype=np.float64)
+    return camera_matrix, dist_coeff
+
+
+def _head_pitch(face_landmarks, image_w, image_h, camera_matrix=None, dist_coeff=None):
+    """用 solvePnP 求头部 pitch 角（度）。无法求解时返回 None。
+
+    P2-5：numpy 改为模块级 import，相机矩阵/畸变系数由 FrameDetector 缓存后传入；
+    单独调用本函数时仍可只传宽高，会临时构造一份（保持旧接口可用）。
+    """
     try:
+        if camera_matrix is None or dist_coeff is None:
+            camera_matrix, dist_coeff = build_camera_matrix(image_w, image_h)
         face_3d, face_2d = [], []
         for idx, x3, y3, z3 in FACE_3D_POINTS:
             lm = face_landmarks[idx]
             face_3d.append((x3, y3, z3))
             face_2d.append((lm.x * image_w, lm.y * image_h))
-        import numpy as np
-        focal = image_w
-        camera_matrix = np.array(
-            [[focal, 0, image_w / 2], [0, focal, image_h / 2], [0, 0, 1]],
-            dtype=np.float64,
-        )
-        dist_coeff = np.zeros((4, 1), dtype=np.float64)
         ok, rvec, _ = cv2.solvePnP(
             np.array(face_3d, dtype=np.float64),
             np.array(face_2d, dtype=np.float64),
@@ -98,18 +118,81 @@ def _head_pitch(face_landmarks, image_w, image_h):
         return None
 
 
+# 躯干关键点：11/12 肩、23/24 髋。只取身体主体判断可见度，
+# 手脚被桌子挡住是正常现象，不该当成离座。
+TORSO_INDICES = (11, 12, 23, 24)
+
+
+def _pose_visibility(body):
+    """P0-2：把姿态关键点的可见度折成一个 0~1 的数。
+
+    没有 visibility 字段的 landmarker（如单测里的 FakeLandmarker）降级为 1.0，
+    维持旧行为"有点即算在座"，不让测试环境误判离座。
+    """
+    if not body:
+        return 0.0
+    candidates = [body[i] for i in TORSO_INDICES if i < len(body)]
+    if not candidates:
+        candidates = list(body)
+    values = []
+    for lm in candidates:
+        v = getattr(lm, "visibility", None)
+        if v is None:
+            continue
+        try:
+            values.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    if not values:
+        return 1.0
+    return sum(values) / len(values)
+
+
+def _quantile(values, q):
+    """取分位数：先排序，按下标 floor(n*q) 取，夹在合法范围内。"""
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    idx = max(0, min(len(ordered) - 1, int(math.floor(len(ordered) * q))))
+    return ordered[idx]
+
+
+def calibrate_threshold_from_samples(opens, closes):
+    """P2-6：睁眼取下四分位、闭眼取上四分位，再取中点。
+
+    均值怕离群帧：睁眼样本混入眨眼、闭眼样本混入"没闭紧"都会把阈值拉偏；
+    四分位把这两头极端帧挡在外面，阈值更贴近真实分界。
+    """
+    if len(opens) < config.CALIBRATE_FRAMES or len(closes) < config.CALIBRATE_FRAMES:
+        return None
+    open_ref = _quantile(opens, config.CALIBRATE_QUANTILE_LOW)
+    close_ref = _quantile(closes, config.CALIBRATE_QUANTILE_HIGH)
+    if open_ref is None or close_ref is None:
+        return None
+    return (open_ref + close_ref) / 2.0
+
+
 class FrameDetector:
     """逐帧检测器，内部维护连续帧计数用于防抖。"""
 
-    def __init__(self, face_det, pose_det, reading_mode=False, threshold_ear=None):
+    def __init__(self, face_det, pose_det, reading_mode=False, threshold_ear=None, clock=None):
         self.face_det = face_det
         self.pose_det = pose_det
         self.reading_mode = reading_mode
         self.threshold_ear = threshold_ear or config.EAR_THRESHOLD
+        # 时间判定统一走可注入的时钟：线上用单调时钟，单测可注入假时钟精确验证秒数，
+        # service 层不传参就走默认，完全不用改 B 线代码。
+        self._clock = clock if clock is not None else time.monotonic
         self._eye_closed_frames = 0
-        self._head_down_frames = 0
-        self._away_frames = 0
-        self._ear_history = deque(maxlen=30)
+        self._head_down_since = None
+        self._away_since = None
+        self._last_blink_mono = -1e9
+        self._ear_window = deque(maxlen=3)   # P1-3：3 帧中值，平滑显示值、挡单帧尖峰
+        self._pitch_window = deque(maxlen=3) # 低头也用中值，避免单帧 pitch 抖动
+        self._ear_history = deque(maxlen=config.CALIBRATE_FRAMES * 2 + 10)
+        self._cached_size = None             # P2-5：相机矩阵按分辨率缓存
+        self._camera_matrix = None
+        self._dist_coeff = None
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
@@ -128,12 +211,12 @@ class FrameDetector:
         return ear
 
     def finish_calibration(self):
-        """取睁眼/闭眼各的一组样本，返回建议阈值（两者中值）。"""
+        """取睁眼/闭眼各的一组样本，返回建议阈值（P2-6：分位数中点）。"""
         opens = [e for p, e in self._ear_history if p == "open"]
         closes = [e for p, e in self._ear_history if p == "close"]
-        if len(opens) < config.CALIBRATE_FRAMES or len(closes) < config.CALIBRATE_FRAMES:
+        threshold = calibrate_threshold_from_samples(opens, closes)
+        if threshold is None:
             return None
-        threshold = (sum(opens) / len(opens) + sum(closes) / len(closes)) / 2.0
         self.threshold_ear = threshold
         self._ear_history.clear()
         return threshold
@@ -147,8 +230,14 @@ class FrameDetector:
         """处理单帧，返回结果字典。
 
         event 取值严格限定：blink / head_down / away / null。
+        所有"持续多久"的判定都基于注入的时钟（秒），不再假设 10fps。
         """
         h, w = frame.shape[:2]
+        now = self._clock()
+        # P2-5：分辨率不变时相机矩阵只算一次
+        if self._cached_size != (w, h):
+            self._camera_matrix, self._dist_coeff = build_camera_matrix(w, h)
+            self._cached_size = (w, h)
         image = self._to_image(frame)
 
         result = {
@@ -164,49 +253,72 @@ class FrameDetector:
         face = face_res.face_landmarks
         body = pose_res.pose_landmarks
 
-        # ---- 离座判定（主要扣分项）：姿态关键点缺失 = 人不在画面 ----
-        if not body:
-            self._away_frames += 1
+        # ---- 离座判定（主要扣分项）----
+        # P0-2：关键点缺失"或"躯干可见度低于阈值都算疑似离座；
+        # 连续 AWAY_CONSEC_SEC 秒才确认，避免 MediaPipe 偶尔漏检一帧就重扣 15 分。
+        visibility = _pose_visibility(body)
+        if not body or visibility < config.AWAY_CONFIDENCE:
+            if self._away_since is None:
+                self._away_since = now
         else:
-            self._away_frames = 0
-        away = self._away_frames >= config.AWAY_CONSEC_FRAMES
+            self._away_since = None
+        away = self._away_since is not None and (now - self._away_since) >= config.AWAY_CONSEC_SEC
         result["away"] = away
         if away:
             result["event"] = "away"
-            # 离座时清空其他计数，避免回来后误触发
-            self._eye_closed_frames = 0
-            self._head_down_frames = 0
+            self._reset_temporal_state()
             return result
 
-        # ---- 眨眼判定（连续帧防抖）----
+        # ---- 眨眼判定 ----
         if face:
             result["face_present"] = True
             lm = face[0]
             ear = (_ear(lm, LEFT_EYE) + _ear(lm, RIGHT_EYE)) / 2.0
-            result["ear"] = ear
+            # P1-3：显示/上报用 3 帧中值，尖峰噪声被抹掉；
+            # 触发仍看原始值——若用中值触发，1~2 帧的快速眨眼会被整段抹平（正是上次修过的漏检坑）。
+            self._ear_window.append(ear)
+            result["ear"] = _quantile(self._ear_window, 0.5)
             if ear < self.threshold_ear:
                 self._eye_closed_frames += 1
             else:
                 if self._eye_closed_frames >= config.EAR_CONSEC_FRAMES:
-                    result["event"] = "blink"
+                    # 冷却：抖动造成的"闭-睁-闭-睁"只记第一次，真实眨眼间隔一般 >0.35s
+                    if now - self._last_blink_mono >= config.EAR_BLINK_COOLDOWN_SEC:
+                        self._last_blink_mono = now
+                        result["event"] = "blink"
                 self._eye_closed_frames = 0
 
             # ---- 低头判定（阅读模式下关闭）----
             if not self.reading_mode:
-                pitch = _head_pitch(lm, w, h)
+                pitch = _head_pitch(lm, w, h, self._camera_matrix, self._dist_coeff)
                 result["pitch"] = pitch
-                if pitch is not None and pitch > config.PITCH_THRESHOLD_DEG:
-                    self._head_down_frames += 1
-                    if self._head_down_frames >= int(config.HEAD_DOWN_SEC * 10):
+                # P1-3：pitch 也取 3 帧中值，单帧姿态抖动不会误开始计时
+                if pitch is not None:
+                    self._pitch_window.append(pitch)
+                    pitch_smooth = _quantile(self._pitch_window, 0.5)
+                else:
+                    pitch_smooth = None
+                if pitch_smooth is not None and pitch_smooth > config.PITCH_THRESHOLD_DEG:
+                    # P0-1：用真实经过的秒数，15fps 下要满 2 秒 = 30 帧，旧的 20 帧只有 1.33 秒
+                    if self._head_down_since is None:
+                        self._head_down_since = now
+                    if now - self._head_down_since >= config.HEAD_DOWN_SEC:
                         if result["event"] is None:
                             result["event"] = "head_down"
                 else:
-                    self._head_down_frames = 0
+                    self._head_down_since = None
+                    self._pitch_window.clear()
         else:
-            self._eye_closed_frames = 0
-            self._head_down_frames = 0
+            self._reset_temporal_state()
 
         return result
+
+    def _reset_temporal_state(self):
+        """离座/无脸时清空短时状态，避免回来后误触发上一状态。"""
+        self._eye_closed_frames = 0
+        self._head_down_since = None
+        self._ear_window.clear()
+        self._pitch_window.clear()
 
 
 def draw_overlay(frame, result, landmarks=None):
