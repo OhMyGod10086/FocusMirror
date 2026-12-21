@@ -225,6 +225,7 @@ class FrameDetector:
         self._eye_closed_frames = 0
         self._head_down_since = None
         self._away_since = None
+        self._away_latched = False   # 当前是否处于"已确认离座"状态，一次离座只上报一次
         self._last_blink_mono = -1e9
         self._ear_window = deque(maxlen=3)   # P1-3：3 帧中值，平滑显示值、挡单帧尖峰
         self._pitch_window = deque(maxlen=3) # 低头也用中值，避免单帧 pitch 抖动
@@ -261,6 +262,8 @@ class FrameDetector:
         self._head_drop_samples = []
         self._head_down_latched = False
         self._head_down_reported = False
+        self._away_since = None
+        self._away_latched = False
 
     def _update_head_drop_baseline(self, ratio):
         """姿态低头几何量的个人基线，滚动自适应（不再一次锁死）。
@@ -349,15 +352,28 @@ class FrameDetector:
         body = pose_res.pose_landmarks
 
         # ---- 离座判定（主要扣分项）----
-        # P0-2：关键点缺失"或"躯干可见度低于阈值都算疑似离座；
-        # 连续 AWAY_CONSEC_SEC 秒才确认，避免 MediaPipe 偶尔漏检一帧就重扣 15 分。
+        # 脸可见 = 人在座的最强证据：能稳定检出人脸关键点并算 EAR 眨眼，人不可能离座。
+        # 旧版只看姿态躯干可见度 < 0.5，真实场景身体前倾/手挡/低头时 visibility
+        # 会掉到阈值下抖动，导致 away 反复进出、下游去重被 None 重置重复计数
+        # （实测 1 分半钟记 7 次，其间 blink 一直在正常记录）。
+        # 只有"脸跟丢 且 躯干可见度低"才算疑似离座；脸在时姿态可见度再低也忽略。
+        face_present = bool(face)
         visibility = _pose_visibility(body)
-        if not body or visibility < config.AWAY_CONFIDENCE:
+        suspicious = (not face_present) and ((not body) or visibility < config.AWAY_CONFIDENCE)
+        if self._away_latched:
+            # 已确认离座：脸重新可见，或躯干可见度回到退出阈值以上，才算回座。
+            # 中间滞后带（0.5~0.65）保持离座态，防阈值附近抖动反复进出。
+            if face_present or visibility >= config.AWAY_EXIT_CONFIDENCE:
+                self._away_latched = False
+                self._away_since = None
+        elif suspicious:
             if self._away_since is None:
                 self._away_since = now
+            elif now - self._away_since >= config.AWAY_CONSEC_SEC:
+                self._away_latched = True
         else:
             self._away_since = None
-        away = self._away_since is not None and (now - self._away_since) >= config.AWAY_CONSEC_SEC
+        away = self._away_latched
         result["away"] = away
         if away:
             result["event"] = "away"
