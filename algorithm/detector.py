@@ -380,33 +380,29 @@ class FrameDetector:
             self._eye_closed_frames = 0
             self._ear_window.clear()
 
-        # ---- 低头判定（双通道：人脸 pitch 优先，姿态几何兜底）----
-        # 根因修复：低头时脸朝下，FaceLandmarker 常跟丢（pitch=None），
-        # 若只在 face 分支里判低头，就永远触发不了。姿态关键点此时仍稳定可见，
-        # 因此新增姿态几何通道；两条通道在正常坐姿期间各自采好基线，任一判定低头即可。
+        # ---- 低头判定（唯一判据：姿态几何 ratio；人脸 pitch 降级为仅显示）----
+        # 根因：pitch 通道只有"相对基线下降 20°"一个条件、无绝对守门，
+        # 而真实坐姿 pitch 自然波动就有 25°（实测 -21~-46°），头随便动一下就凑够
+        # 20° → 触发；event 在 None/head_down 间高频抖动，去重失效，一会话误记 43 次
+        # （数据库那 43 条 head_down 的 value 全是 -21~-46° 的 pitch，铁证）。
+        # 姿态 ratio=(鼻尖y-双耳中点y)/耳距 与画面绝对位置、摄像头高低无关，
+        # 正常坐姿 0.35~0.47、低头 0.80，分离度极高，且已有绝对下限守门，
+        # 因此低头判定只认姿态通道；脸跟丢时姿态点仍可见，天然覆盖原 pitch 兜底场景。
         if not self.reading_mode:
             head_down = False
 
-            # 通道 A：人脸 pitch（脸可见时精度高）
+            # 通道 A：人脸 pitch —— 只计算并显示，不参与低头触发
             if face:
                 pitch = _head_pitch(lm, w, h, self._camera_matrix, self._dist_coeff)
                 result["pitch"] = pitch
-                pitch_baseline = self._update_pitch_baseline(pitch)
-                # P1-3：pitch 也取 3 帧中值，单帧姿态抖动不会误开始计时
                 if pitch is not None:
                     self._pitch_window.append(pitch)
-                    pitch_smooth = _quantile(self._pitch_window, 0.5)
-                else:
-                    pitch_smooth = None
-                if (pitch_baseline is not None and pitch_smooth is not None
-                        and (pitch_baseline - pitch_smooth) > config.PITCH_THRESHOLD_DEG):
-                    head_down = True
+                    self._update_pitch_baseline(pitch)  # 保留基线供实验报告/调试观察
 
-            # 通道 B：姿态几何（脸跟丢时兜底；正常坐姿期间也在采基线）
+            # 通道 B：姿态几何 —— 唯一低头判据
             # 双条件防误触发：必须同时满足
             #   1) 绝对下限 ratio > HEAD_DROP_ABS_MIN（正常坐姿 0.41~0.47 永远够不到）
             #   2) 相对基线 ratio - baseline > HEAD_DROP_RATIO_THRESHOLD
-            # 只靠相对基线会被"基线失配 + 坐姿变化"坑（曾误触发 43 次）。
             if body:
                 ratio = _pose_head_drop_ratio(body)
                 drop_baseline = self._update_head_drop_baseline(ratio)
@@ -415,7 +411,7 @@ class FrameDetector:
                         and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD):
                     head_down = True
 
-            # 统一计时：任一通道判定低头即开始计时，满 HEAD_DOWN_SEC 秒才触发
+            # 计时：姿态判定低头满 HEAD_DOWN_SEC 秒才触发一次
             if head_down:
                 if self._head_down_since is None:
                     self._head_down_since = now
