@@ -440,6 +440,30 @@ class TestHeadDownPoseFallback(unittest.TestCase):
         again = self._tick(det, make_pose_landmarks(0.80), 1.0)
         self.assertNotIn("head_down", again, "坐直后须重新计时满 2 秒")
 
+    def test_one_head_down_with_jitterfires_only_once(self):
+        """核心回归：一次低头即使 ratio 在滞后带抖动，也只能上报一次。
+
+        用户实测低头一次却记 3 次（23:11:07/11/11/11:17）——ratio 在阈值
+        附近抖动，event 在 head_down/None 间跳变，下游去重被 None 重置。
+        修法：进入 0.58 / 退出 0.52 的滞后带 + 同一次低头只上报一次。
+        """
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
+        # 低头 2.2 秒 → 应触发且只触发一次
+        down1 = self._tick(det, make_pose_landmarks(0.80), 2.2)
+        self.assertEqual(down1.count("head_down"), 1, "一次低头应只上报一次")
+        # 保持低头，ratio 在滞后带 0.55 抖动 3 秒（未真正抬头）→ 不能再报
+        jitter = self._tick(det, make_pose_landmarks(0.55), 3.0)
+        self.assertNotIn("head_down", jitter, "抖动未真正抬头，不该重复上报")
+        # 继续低头回到 0.80 → 仍不能报
+        still_down = self._tick(det, make_pose_landmarks(0.80), 2.0)
+        self.assertNotIn("head_down", still_down, "同一次低头期间始终只报一次")
+        # 真正抬头（0.35 < 退出下限）→ 解锁
+        self._tick(det, make_pose_landmarks(0.35), 0.5)
+        # 再次低头 → 应能重新上报一次
+        down2 = self._tick(det, make_pose_landmarks(0.80), 2.2)
+        self.assertEqual(down2.count("head_down"), 1, "抬头后再次低头应重新上报一次")
+
     def test_pose_ratio_helper(self):
         from algorithm.detector import _pose_head_drop_ratio
 
