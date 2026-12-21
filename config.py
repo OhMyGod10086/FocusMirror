@@ -33,7 +33,8 @@ HEAD_DROP_EXIT_MIN = 0.52         # 退出滞后：ratio 须回落到 0.52 以�
 HEAD_DROP_RATIO_THRESHOLD = 0.15  # 相对基线增大超过此值才算低头（配合绝对下限，可适度放宽覆盖轻度低头）
 HEAD_DROP_BASELINE_QUANTILE = 0.25 # 基线下四分位（偏抬头），抗开局低头污染
 HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
-AWAY_CONFIDENCE = 0.5         # 姿态关键点平均可见度低于此值视为离座（旧版定义了却从未使用）
+AWAY_CONFIDENCE = 0.5         # 姿态躯干可见度低于此值=疑似离座（仅在人脸跟丢时才用，脸可见一律算在座）
+AWAY_EXIT_CONFIDENCE = 0.65   # 退出滞后：离座后须脸重现或躯干可见度回到此值以上才算回座（防阈值抖动反复进出）
 AWAY_CONSEC_SEC = 1.5         # 连续低置信度持续秒数（防抖，替代旧 AWAY_CONSEC_FRAMES=15@10fps）
 # 兼容旧配置：下面两个常量只做保留，判定已改用上面的秒数版本
 AWAY_CONSEC_FRAMES = 15
