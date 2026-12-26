@@ -69,6 +69,16 @@ def create_app(
     state = AppState(cfg)
     db = Database(cfg)
     db.init_db()
+    saved_cal = db.load_calibration()
+    if saved_cal is not None:
+        if state.restore_calibration(
+            open_ear=saved_cal.get("open_ear"),
+            close_ear=saved_cal.get("close_ear"),
+            threshold_ear=saved_cal["threshold_ear"],
+        ):
+            logging.getLogger(__name__).info(
+                "已恢复上次的 EAR 校准阈值: %.4f", state.get_threshold_ear()
+            )
     event_bus = EventBus(max_queue_size=cfg.sse_queue_size)
     session_service = SessionService(cfg, state, db, event_bus)
     video_stream = VideoStreamService(cfg, state, db, session_service, analyzer=analyzer)

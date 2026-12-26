@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import statistics
 import threading
@@ -20,6 +21,8 @@ from datetime import datetime
 from typing import Any
 
 from config import VALID_CALIBRATION_PHASES, VALID_EVENTS, VALID_MODES, Config
+
+logger = logging.getLogger(__name__)
 
 
 def now_iso() -> str:
@@ -393,13 +396,41 @@ class AppState:
                 self._open_ear = cal.result_median
             elif cal.phase == "close":
                 self._close_ear = cal.result_median
-            # 若已完成双阶段校准，取中点；仅完成单阶段时与默认对侧值求中点，保证阈值合理可用
-            open_ref = self._open_ear if self._open_ear is not None else self._config.default_open_ear
-            close_ref = self._close_ear if self._close_ear is not None else self._config.default_close_ear
-            self._threshold_ear = round((open_ref + close_ref) / 2.0, 4)
+            # 两个阶段都采完时检查一下差值：差得太近说明可能忘了闭眼，先保留原阈值
+            if self._open_ear is not None and self._close_ear is not None:
+                if self._open_ear - self._close_ear < 0.02:
+                    logger.warning(
+                        "校准结果不太对（睁眼 %.4f 与闭眼 %.4f 太接近），保留当前阈值 %.4f",
+                        self._open_ear,
+                        self._close_ear,
+                        self._threshold_ear,
+                    )
+                else:
+                    self._threshold_ear = round((self._open_ear + self._close_ear) / 2.0, 4)
+            else:
+                open_ref = self._open_ear if self._open_ear is not None else self._config.default_open_ear
+                close_ref = self._close_ear if self._close_ear is not None else self._config.default_close_ear
+                if open_ref > close_ref:
+                    self._threshold_ear = round((open_ref + close_ref) / 2.0, 4)
             cal.completed_event.set()
             return True
         return False
+
+    def restore_calibration(
+        self,
+        *,
+        open_ear: float | None,
+        close_ear: float | None,
+        threshold_ear: float,
+    ) -> bool:
+        """启动时恢复上次保存的校准阈值。"""
+        if not self._is_valid_ear(threshold_ear):
+            return False
+        with self._lock:
+            self._open_ear = round(float(open_ear), 4) if (open_ear is not None and self._is_valid_ear(open_ear)) else None
+            self._close_ear = round(float(close_ear), 4) if (close_ear is not None and self._is_valid_ear(close_ear)) else None
+            self._threshold_ear = round(float(threshold_ear), 4)
+            return True
 
     def finish_calibration_result(self) -> dict[str, Any]:
         """读取最新校准结果并确保中止未完成的任务。"""

@@ -60,6 +60,9 @@ class VideoStreamService:
         self._frame_cond = threading.Condition()
         self._latest_jpeg: bytes = b""
         self._frame_seq: int = 0
+        self._mjpeg_viewers: int = 0
+        self._actual_fps: float = 0.0
+        self._last_loop_mono: float | None = None
 
         # 暂时记一下刚发生的眨眼/低头，以及上一次的会话 ID（换新会话时清空评分记录）
         self._latch_lock = threading.Lock()
@@ -126,6 +129,22 @@ class VideoStreamService:
                 f"校准超时：在 {self._config.calibration_timeout_sec:.0f}s 内仅采集到 "
                 f"{result['collected']}/{result['target']} 帧有效 EAR 数据"
             )
+        # 两阶段数值正常时保存到本地，下次启动自动沿用
+        open_ear = result.get("open_ear")
+        close_ear = result.get("close_ear")
+        should_save = (
+            (open_ear is not None and close_ear is not None and open_ear - close_ear >= 0.02)
+            or (open_ear is None) != (close_ear is None)
+        )
+        if should_save:
+            try:
+                self._db.save_calibration(
+                    open_ear=open_ear,
+                    close_ear=close_ear,
+                    threshold_ear=result["threshold_ear"],
+                )
+            except OSError as exc:
+                logger.warning("保存校准记录失败: %s", exc)
         logger.info(
             "校准完成: phase=%s, median_ear=%s, threshold_ear=%s",
             phase,
@@ -141,25 +160,35 @@ class VideoStreamService:
         with self._frame_cond:
             return self._latest_jpeg
 
+    def mjpeg_viewer_count(self) -> int:
+        with self._frame_cond:
+            return self._mjpeg_viewers
+
     def mjpeg_generator(self) -> Iterator[bytes]:
+        with self._frame_cond:
+            self._mjpeg_viewers += 1
         last_seq = -1
-        while not self._stop_event.is_set():
+        try:
+            while not self._stop_event.is_set():
+                with self._frame_cond:
+                    if self._frame_seq == last_seq:
+                        self._frame_cond.wait(timeout=1.0)
+                    if self._stop_event.is_set():
+                        break
+                    if self._frame_seq == last_seq or not self._latest_jpeg:
+                        continue
+                    frame_bytes = self._latest_jpeg
+                    last_seq = self._frame_seq
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(frame_bytes)}\r\n\r\n".encode("ascii")
+                    + frame_bytes
+                    + b"\r\n"
+                )
+        finally:
             with self._frame_cond:
-                if self._frame_seq == last_seq:
-                    self._frame_cond.wait(timeout=1.0)
-                if self._stop_event.is_set():
-                    break
-                if self._frame_seq == last_seq or not self._latest_jpeg:
-                    continue
-                frame_bytes = self._latest_jpeg
-                last_seq = self._frame_seq
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n"
-                + f"Content-Length: {len(frame_bytes)}\r\n\r\n".encode("ascii")
-                + frame_bytes
-                + b"\r\n"
-            )
+                self._mjpeg_viewers = max(0, self._mjpeg_viewers - 1)
 
     def _publish_jpeg(self, jpeg_bytes: bytes) -> None:
         if not jpeg_bytes:
@@ -254,12 +283,13 @@ class VideoStreamService:
             color = (0, 0, 255)
         cv2.putText(frame, f"Status: {label}", (18, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2, cv2.LINE_AA)
         ear_txt = f"{snap.ear:.3f}" if snap.ear is not None else "--"
+        fps_txt = f"{self._actual_fps:.1f}" if self._actual_fps > 0 else "--"
         cv2.putText(
             frame,
-            f"EAR: {ear_txt} | Score: {snap.focus_score} | Mode: {snap.mode}",
+            f"EAR: {ear_txt} | TH: {snap.threshold_ear:.3f} | Score: {snap.focus_score} | {fps_txt} fps",
             (18, 66),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
+            0.56,
             (255, 255, 255),
             2,
             cv2.LINE_AA,
@@ -372,6 +402,12 @@ class VideoStreamService:
 
         while not self._stop_event.is_set():
             loop_start = time.monotonic()
+            if self._last_loop_mono is not None:
+                dt = loop_start - self._last_loop_mono
+                if dt > 0:
+                    inst_fps = 1.0 / dt
+                    self._actual_fps = inst_fps if self._actual_fps == 0 else (self._actual_fps * 0.8 + inst_fps * 0.2)
+            self._last_loop_mono = loop_start
             frame = self._read_frame()
 
             try:
@@ -404,14 +440,16 @@ class VideoStreamService:
             except Exception as exc:
                 logger.exception("单帧算法分析异常，已跳过本帧: %s", exc)
 
-            try:
-                if frame is not None and cv2 is not None:
-                    jpeg_bytes = self._encode_cv_frame(self._draw_safe_overlay(frame.copy()))
-                else:
-                    jpeg_bytes = self._render_placeholder_jpeg()
-                self._publish_jpeg(jpeg_bytes)
-            except Exception as exc:
-                logger.warning("生成 JPEG 帧异常: %s", exc)
+            # 没人看视频画面时跳过 JPEG 编码，省点 CPU
+            if self.mjpeg_viewer_count() > 0:
+                try:
+                    if frame is not None and cv2 is not None:
+                        jpeg_bytes = self._encode_cv_frame(self._draw_safe_overlay(frame.copy()))
+                    else:
+                        jpeg_bytes = self._render_placeholder_jpeg()
+                    self._publish_jpeg(jpeg_bytes)
+                except Exception as exc:
+                    logger.warning("生成 JPEG 帧异常: %s", exc)
 
             now_mono = time.monotonic()
             if now_mono >= next_sse_mono:

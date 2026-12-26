@@ -51,6 +51,7 @@ class Database:
     def __init__(self, config: Config) -> None:
         self._db_path: Path = config.db_path
         self._score_dir: Path = config.score_series_dir
+        self._calibration_path: Path = config.data_dir / "calibration.json"
         self._lock = threading.RLock()
 
     @contextmanager
@@ -222,3 +223,37 @@ class Database:
         if not scores:
             return None
         return round(sum(scores) / len(scores), 1)
+
+    # ------------------------------------------------------------------
+    # 个人 EAR 校准结果保存（重启后不用重新校准）
+    # ------------------------------------------------------------------
+    def save_calibration(
+        self,
+        *,
+        open_ear: float | None,
+        close_ear: float | None,
+        threshold_ear: float,
+    ) -> None:
+        self._calibration_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "open_ear": open_ear,
+            "close_ear": close_ear,
+            "threshold_ear": threshold_ear,
+            "updated_at": now_iso(),
+        }
+        tmp = self._calibration_path.with_suffix(".json.tmp")
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        with self._lock:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, self._calibration_path)
+
+    def load_calibration(self) -> dict[str, Any] | None:
+        if not self._calibration_path.is_file():
+            return None
+        try:
+            data = json.loads(self._calibration_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("threshold_ear"), (int, float)):
+                return data
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("读取校准记录失败: %s", exc)
+        return None

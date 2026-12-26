@@ -294,6 +294,53 @@ def run_core_tests() -> list[tuple[str, bool, str]]:
             "AlgorithmAdapter 不应二次包装 NormalizedResult，实际: %r" % (r4,)
         )
 
+    def test_calibration_persistence_and_guard() -> None:
+        """验证校准结果可保存/恢复，以及睁闭眼太接近时不会把阈值改歪。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(
+                {
+                    "data_dir": tmp,
+                    "db_path": f"{tmp}/fm.db",
+                    "score_series_dir": f"{tmp}/scores",
+                    "calibration_frames": 5,
+                }
+            )
+            db = Database(cfg)
+            db.init_db()
+            state = AppState(cfg)
+
+            # 正常校准：睁眼 0.34 / 闭眼 0.14 -> 阈值 0.24
+            state.start_calibration("open", target_frames=5)
+            for _ in range(5):
+                state.feed_calibration_sample(0.34)
+            state.start_calibration("close", target_frames=5)
+            for _ in range(5):
+                state.feed_calibration_sample(0.14)
+            res = state.finish_calibration_result()
+            assert res["threshold_ear"] == 0.24
+            db.save_calibration(
+                open_ear=res["open_ear"],
+                close_ear=res["close_ear"],
+                threshold_ear=res["threshold_ear"],
+            )
+
+            # 新实例启动后能自动恢复
+            loaded = db.load_calibration()
+            assert loaded is not None and loaded["threshold_ear"] == 0.24
+            state2 = AppState(cfg)
+            assert state2.restore_calibration(
+                open_ear=loaded["open_ear"],
+                close_ear=loaded["close_ear"],
+                threshold_ear=loaded["threshold_ear"],
+            )
+            assert state2.get_threshold_ear() == 0.24
+
+            # 防呆：闭眼时忘了闭眼（0.33 与 0.34 太接近），应保留原阈值 0.24
+            state2.start_calibration("close", target_frames=5)
+            for _ in range(5):
+                state2.feed_calibration_sample(0.33)
+            assert state2.get_threshold_ear() == 0.24
+
     def test_event_bus_and_worker_mock() -> None:
         bus = EventBus(max_queue_size=2)
         p1 = {"focus_score": 90, "event": None, "remaining_sec": 100, "mode": "normal", "ts": "2026-12-21T12:00:00"}
@@ -348,6 +395,7 @@ def run_core_tests() -> list[tuple[str, bool, str]]:
     _run_case("A 线真实 FocusScorer 与 FrameDetectorBridge 联动", test_a_line_bridge_with_real_focus_scorer, results)
     _run_case("C 线 SSE 规则（away 持续、head_down 只推一次）", test_c_line_sse_edge_semantics, results)
     _run_case("EAR 中值校准、异常帧过滤与完成锁定", test_ear_median_calibration_and_lockout, results)
+    _run_case("EAR 校准结果保存恢复与防呆检查", test_calibration_persistence_and_guard, results)
     _run_case("通用算法签名与返回格式兼容", test_algorithm_adapter_compatibility, results)
     _run_case("EventBus 队列满时丢旧消息与后台 Mock 线程", test_event_bus_and_worker_mock, results)
     return results
