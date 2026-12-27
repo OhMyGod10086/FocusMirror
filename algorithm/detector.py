@@ -358,7 +358,9 @@ class FrameDetector:
         # 旧版只看姿态躯干可见度 < 0.5，真实场景身体前倾/手挡/低头时 visibility
         # 会掉到阈值下抖动，导致 away 反复进出、下游去重被 None 重置重复计数
         # （实测 1 分半钟记 7 次，其间 blink 一直在正常记录）。
-        # 只有"脸跟丢 且 躯干可见度低"才算疑似离座；脸在时姿态可见度再低也忽略。
+        # 进一步：手遮眼睛/低头会让脸跟丢，同时躯干可见度降到 0.2~0.5，旧阈值
+        # 会把"遮挡"当成"离座"（实测遮眼一次记 2 次 away）。因此收紧到"躯干真的
+        # 消失或几乎看不见"(<0.20) 且持续 3 秒；脸在时姿态可见度再低也忽略。
         face_present = bool(face)
         visibility = _pose_visibility(body)
         suspicious = (not face_present) and ((not body) or visibility < config.AWAY_CONFIDENCE)
