@@ -268,14 +268,16 @@ class FrameDetector:
     def _update_head_drop_baseline(self, ratio):
         """姿态低头几何量的个人基线，滚动自适应（不再一次锁死）。
 
-        只用"明显不是低头"的帧（ratio < 绝对下限）更新基线，避免低头时
-        把基线本身拉高、导致回头后基线失配。下四分位抗偶发抖动。
+        只用"明显不是低头"的帧更新基线，避免低头时把基线拉高。门槛随个人
+        基线走（baseline + HEAD_DROP_BASELINE_OFFSET）；基线尚未建立时用
+        HEAD_DROP_ABS_MIN 作临时上限，防止开局低头污染基线。下四分位抗抖动。
         样本未满返回 None（此时不做姿态低头判定）。
         """
         if ratio is None:
             return self._head_drop_baseline
-        # 只在此刻明显不是低头时，才把该帧纳入基线样本
-        if ratio < config.HEAD_DROP_ABS_MIN:
+        sample_floor = (self._head_drop_baseline + config.HEAD_DROP_BASELINE_OFFSET
+                        if self._head_drop_baseline is not None else config.HEAD_DROP_ABS_MIN)
+        if ratio < sample_floor:
             self._head_drop_samples.append(ratio)
         if len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
             self._head_drop_baseline = _quantile(self._head_drop_samples, config.HEAD_DROP_BASELINE_QUANTILE)
@@ -423,18 +425,22 @@ class FrameDetector:
                     self._update_pitch_baseline(pitch)  # 保留基线供实验报告/调试观察
 
             # 通道 B：姿态几何 —— 唯一低头判据，带滞后锁存（施密特触发器）
-            # 进入低头：ratio > ABS_MIN(0.58) 且 ratio - baseline > 阈值
-            # 退出低头：ratio < EXIT_MIN(0.52) 才算真正抬头
-            # 中间 0.52~0.58 是滞后带：抖动在此区间不会反复进出，杜绝一次低头记多次。
+            # 门槛相对个人基线自适应（兼容不同摄像头高度/俯仰角）：
+            #   进入低头：ratio > baseline + 0.20 且 ratio - baseline > 阈值
+            #   退出低头：ratio < baseline + 0.20 - 0.06 才算真正抬头
+            # 中间滞后带不反复进出，杜绝一次低头记多次；绝对下限不再写死，
+            # 只用于开局基线采样过滤。
             if body:
                 ratio = _pose_head_drop_ratio(body)
                 drop_baseline = self._update_head_drop_baseline(ratio)
                 if ratio is not None and drop_baseline is not None:
-                    enter_down = (ratio > config.HEAD_DROP_ABS_MIN
+                    enter_floor = drop_baseline + config.HEAD_DROP_BASELINE_OFFSET
+                    exit_floor = enter_floor - config.HEAD_DROP_EXIT_OFFSET
+                    enter_down = (ratio > enter_floor
                                   and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD)
                     if enter_down:
                         self._head_down_latched = True
-                    elif ratio < config.HEAD_DROP_EXIT_MIN:
+                    elif ratio < exit_floor:
                         self._head_down_latched = False  # 真正抬头才解锁
             else:
                 # 姿态整段丢失（离座）时解锁，避免回来后沿用旧低头态
