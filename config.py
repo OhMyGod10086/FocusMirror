@@ -34,9 +34,9 @@ HEAD_DROP_EXIT_MIN = 0.52         # 兼容旧常量保留，实际判定已改�
 HEAD_DROP_RATIO_THRESHOLD = 0.15  # 相对基线增大超过此值（被 +0.20 覆盖，保留语义便于调参）
 HEAD_DROP_BASELINE_QUANTILE = 0.25 # 基线下四分位（偏抬头），抗开局低头污染
 HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
-AWAY_CONFIDENCE = 0.5         # 姿态躯干可见度低于此值=疑似离座（仅在人脸跟丢时才用，脸可见一律算在座）
-AWAY_EXIT_CONFIDENCE = 0.65   # 退出滞后：离座后须脸重现或躯干可见度回到此值以上才算回座（防阈值抖动反复进出）
-AWAY_CONSEC_SEC = 1.5         # 连续低置信度持续秒数（防抖，替代旧 AWAY_CONSEC_FRAMES=15@10fps）
+AWAY_CONFIDENCE = 0.20        # 姿态躯干可见度低于此值=疑似离座（仅人脸跟丢时才用；0.5 会被遮脸/低头拉低误报）
+AWAY_EXIT_CONFIDENCE = 0.40   # 退出滞后：离座后须脸重现或躯干可见度回到此值以上才算回座（防阈值抖动反复进出）
+AWAY_CONSEC_SEC = 3.0         # 连续低置信度持续秒数（滤掉短暂遮脸/低头；真起身时躯干出画面照样能记）
 # 兼容旧配置：下面两个常量只做保留，判定已改用上面的秒数版本
 AWAY_CONSEC_FRAMES = 15
 CALIBRATE_QUANTILE_LOW = 0.25  # 睁眼样本取下四分位：排除中途眨眼混进来的极低帧
