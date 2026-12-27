@@ -474,7 +474,7 @@ class TestHeadDownPoseFallback(unittest.TestCase):
 
         用户实测低头一次却记 3 次（23:11:07/11/11/11:17）——ratio 在阈值
         附近抖动，event 在 head_down/None 间跳变，下游去重被 None 重置。
-        修法：进入 0.58 / 退出 0.52 的滞后带 + 同一次低头只上报一次。
+        修法：进入 基线+0.20 / 退出 基线+0.14 的滞后带 + 同一次低头只上报一次。
         """
         det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
         self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
@@ -508,7 +508,7 @@ class TestHeadDownFalsePositive(unittest.TestCase):
     1) 基线采一次就锁死，换坐姿/换时间点后失配；
     2) 只看相对基线，没有绝对下限，正常波动也能超阈。
 
-    修法：基线滚动自适应 + 绝对下限 ratio>HEAD_DROP_ABS_MIN 双条件。
+    修法：基线滚动自适应 + 相对个人基线门槛（baseline + HEAD_DROP_BASELINE_OFFSET）。
     """
 
     def setUp(self):
@@ -545,18 +545,33 @@ class TestHeadDownFalsePositive(unittest.TestCase):
         events = self._tick(det, make_pose_landmarks(0.45), 3.0)
         self.assertNotIn("head_down", events, "基线跟上后不该再误判")
 
-    def test_absolute_floor_blocks_false_positive(self):
-        """即使相对基线超标，ratio 未过绝对下限 0.58 也不判低头。"""
+    def test_adaptive_floor_blocks_false_positive(self):
+        """门槛随个人基线走：正常波动（< baseline+0.20）不误判，真低头能触发。"""
         det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
-        # 人为把基线压到很低（模拟极端失配），ratio=0.50 相对超标但未过绝对下限
         det._head_drop_baseline = 0.20
         det._head_drop_samples.extend([0.20] * config.PITCH_BASELINE_FRAMES)
-        events = self._tick(det, make_pose_landmarks(0.50), 3.0)
-        self.assertNotIn("head_down", events, "ratio 未过绝对下限，必须守门")
-        # 真低头 ratio=0.80 仍能触发
+        # ratio=0.35 相对基线 +0.15 < +0.20，仍是正常波动
+        events = self._tick(det, make_pose_landmarks(0.35), 3.0)
+        self.assertNotIn("head_down", events, "未过自适应门槛，必须守门")
+        # 真低头 ratio=0.50（相对基线 +0.30 > +0.20）仍能触发
         with patch("algorithm.detector._head_pitch", return_value=None):
-            events = self._tick(det, make_pose_landmarks(0.80), 3.0)
+            events = self._tick(det, make_pose_landmarks(0.50), 3.0)
         self.assertIn("head_down", events, "真低头必须仍能触发")
+
+    def test_low_camera_angle_head_down_triggers(self):
+        """回归：换人/换摄像头角度后个人基线偏低（0.30），低头 ratio=0.54 也应触发。
+
+        旧版写死绝对下限 0.58，导致许梓歆三场真机测试低头全记 0。
+        新门槛 = 0.30 + 0.20 = 0.50，0.54 跨得过去；正常波动 0.30~0.36 不误报。
+        """
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.30), config.PITCH_BASELINE_FRAMES / 15.0)
+        wobble = []
+        for ratio in (0.32, 0.35, 0.34, 0.36, 0.33, 0.31):
+            wobble += self._tick(det, make_pose_landmarks(ratio), 0.5)
+        self.assertNotIn("head_down", wobble, "低基线正常坐姿波动不该误判")
+        down = self._tick(det, make_pose_landmarks(0.54), 2.2)
+        self.assertEqual(down.count("head_down"), 1, "低基线用户的真实低头必须触发且只报一次")
 
 
 if __name__ == "__main__":
