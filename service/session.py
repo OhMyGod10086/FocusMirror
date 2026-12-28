@@ -110,20 +110,29 @@ class SessionService:
         }
 
     def publish_sse_tick(self, *, latched_event: str | None = None) -> dict[str, Any]:
-        """记录评分点并向所有 SSE 客户端广播一帧五字段状态。
+        """记录评分点并向所有 SSE 客户端广播本拍五字段状态。
 
         严格对齐 C 线 FRONTEND.md 约定：
         - `away` 作为持续离座状态，在离座期间每秒持续推送，回座后恢复 `null`；
-        - `blink` 和 `head_down` 只在刚发生时推一次，免得前端重复计数。
+        - `blink` / `head_down` 取自 AppState 的待发队列，与数据库写入同源同序，
+          同一秒内并发出现多个事件时逐条推送，不再互相挤掉；
+        - `latched_event` 仅为兼容旧调用方保留。
         """
         self._state.record_score_point()
         snap = self._state.snapshot()
-        if snap.event == "away":
-            sse_event: str | None = "away"
-        elif latched_event in ("blink", "head_down"):
-            sse_event = latched_event
+        pending = self._state.drain_pending_sse_events()
+        if latched_event in ("blink", "head_down"):
+            pending.append(latched_event)
+        continuous: str | None = "away" if snap.event == "away" else None
+        if pending:
+            events: list[str | None] = list(pending)
+            if continuous == "away":
+                events.append("away")
         else:
-            sse_event = None
-        payload = self.build_sse_payload(sse_event, use_override=True)
-        self._event_bus.publish(payload)
-        return payload
+            events = [continuous]
+        last_payload: dict[str, Any] | None = None
+        for event_val in events:
+            last_payload = self.build_sse_payload(event_val, use_override=True)
+            self._event_bus.publish(last_payload)
+        assert last_payload is not None
+        return last_payload

@@ -6,7 +6,7 @@
 3. 离座暂停按“当前帧是不是 away”来控制（离座时暂停，任一非 away 帧立刻恢复），
    防止人坐回来后倒计时一直停着不动。
 4. 校准采够帧数就标成完成，后面再来的帧直接忽略，免得在 API 返回前把结果覆盖掉。
-5. 事件入库去重：离座和低头刚开始时记一条到数据库（SSE 仍按帧反映持续状态）；眨眼加 0.35s 冷却避免重复算。
+5. 事件入库与 SSE 离散事件同源去重：离座和低头刚开始时写库并入待发队列（持续状态仍按帧反映）；眨眼加 0.35s 冷却避免重复算。
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import math
 import statistics
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -113,6 +114,9 @@ class AppState:
         self._last_score_series_t: int = -1
         self._score_series_dirty: bool = False
 
+        # 待推送 SSE 的离散事件队列：与写库事件同源同序，避免两路去重不一致丢事件
+        self._pending_sse_events: deque[str] = deque(maxlen=64)
+
         # 诊断信息
         self._camera_status: str = "initializing"
         self._algorithm_name: str = "pending"
@@ -139,6 +143,7 @@ class AppState:
             self._score_series = []
             self._last_score_series_t = -1
             self._score_series_dirty = False
+            self._pending_sse_events.clear()
 
     def finish_session(self) -> tuple[SessionSnapshot, list[dict[str, int]]] | None:
         """结束当前会话，返回结束时的状态和评分记录副本。"""
@@ -161,6 +166,7 @@ class AppState:
             self._score_series = []
             self._last_score_series_t = -1
             self._score_series_dirty = False
+            self._pending_sse_events.clear()
             return snap, series_copy
 
     def _compute_timing_locked(self, now_mono: float) -> tuple[float, float, int, bool]:
@@ -316,7 +322,30 @@ class AppState:
             else:
                 self._active_persisted_state = None
 
+            # 写库事件与 SSE 离散事件同源同序：这里入队，杜绝两路去重各自丢事件
+            if db_event is not None and db_event["type"] in ("blink", "head_down"):
+                self._enqueue_sse_event_locked(db_event["type"])
+
             return db_event
+
+    def _enqueue_sse_event_locked(self, event: str) -> None:
+        # 连续同类型帧只留一条，避免旧调用方逐帧入队导致重复计数
+        if event in ("blink", "head_down") and (
+            not self._pending_sse_events or self._pending_sse_events[-1] != event
+        ):
+            self._pending_sse_events.append(event)
+
+    def enqueue_sse_event(self, event: str) -> None:
+        """兼容旧调用方：把一个离散事件排入待发 SSE 队列。"""
+        with self._lock:
+            self._enqueue_sse_event_locked(event)
+
+    def drain_pending_sse_events(self) -> list[str]:
+        """按发生顺序取出并清空本拍待推送的离散事件。"""
+        with self._lock:
+            events = list(self._pending_sse_events)
+            self._pending_sse_events.clear()
+            return events
 
     def record_score_point(self) -> None:
         """按当前已有效专注秒数记录一个评分采样点（供 1Hz 定时任务调用）。"""
