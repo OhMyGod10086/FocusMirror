@@ -223,14 +223,14 @@ class TestTimeBasedJudgement(unittest.TestCase):
         self.assertNotIn("head_down", again, "抬头后必须重新计时满 2 秒")
 
     def test_low_visibility_away_only_after_duration(self):
-        """真离座场景：脸跟丢 + 躯干可见度低，持续 1.5 秒才判离座。"""
+        """真离座场景：脸跟丢 + 躯干几乎不可见，持续 3 秒才判离座。"""
         clock = FakeClock()
         low = [FakeLM(0.5, 0.5, visibility=0.1) for _ in range(25)]
         det = FrameDetector(
             FakeLandmarker(), FakeLandmarker(pose_landmarks=low), clock=clock
         )
-        self.assertNotIn("away", self._tick(det, clock, 1.0))
-        self.assertIn("away", self._tick(det, clock, 0.8))  # 累计 1.8 秒 > 1.5 秒
+        self.assertNotIn("away", self._tick(det, clock, 2.0), "2 秒不够，不给短暂遮挡记离座")
+        self.assertIn("away", self._tick(det, clock, 1.2))  # 累计 3.2 秒 > 3.0 秒
 
     def test_face_present_with_low_pose_visibility_is_not_away(self):
         """回归：脸可见时躯干可见度再低也不算离座。
@@ -245,20 +245,39 @@ class TestTimeBasedJudgement(unittest.TestCase):
         )
         self.assertNotIn("away", self._tick(det, clock, 4.0), "脸可见一律算在座")
 
+    def test_hand_cover_face_with_visible_torso_is_not_away(self):
+        """回归：遮眼/低头时脸跟丢但躯干仍在画面(0.35)，不算离座。"""
+        clock = FakeClock()
+        mid = [FakeLM(0.5, 0.5, visibility=0.35) for _ in range(25)]
+        det = FrameDetector(
+            FakeLandmarker(), FakeLandmarker(pose_landmarks=mid), clock=clock
+        )
+        self.assertNotIn("away", self._tick(det, clock, 5.0), "躯干可见度 0.35 说明人还在座")
+
+    def test_brief_hand_cover_under_three_sec_is_not_away(self):
+        """回归：短暂遮眼 2 秒后恢复，绝不能记离座（实测曾记 2 次）。"""
+        clock = FakeClock()
+        mk = lambda v: [FakeLM(0.5, 0.5, visibility=v) for _ in range(25)]
+        pose = FakeLandmarker(pose_landmarks=mk(0.1))
+        det = FrameDetector(FakeLandmarker(), pose, clock=clock)
+        self.assertNotIn("away", self._tick(det, clock, 2.0), "2 秒遮挡不算离座")
+        pose._pose_landmarks = mk(0.9)
+        self.assertNotIn("away", self._tick(det, clock, 4.0), "恢复后仍不该补记离座")
+
     def test_away_hysteresis_no_repeat_on_jitter(self):
         """回归：一次离座期间可见度在阈值附近抖动，不反复进出重复计数。"""
         clock = FakeClock()
         mk = lambda v: [FakeLM(0.5, 0.5, visibility=v) for _ in range(25)]
         pose = FakeLandmarker(pose_landmarks=mk(0.1))
         det = FrameDetector(FakeLandmarker(), pose, clock=clock)
-        self.assertIn("away", self._tick(det, clock, 1.6), "低可见度 1.6 秒应进入离座")
-        pose._pose_landmarks = mk(0.55)  # 抖动进滞后带 0.5~0.65
+        self.assertIn("away", self._tick(det, clock, 3.2), "几乎不可见 3.2 秒应进入离座")
+        pose._pose_landmarks = mk(0.30)  # 抖动进滞后带 0.20~0.40
         self.assertIn("away", self._tick(det, clock, 0.5), "滞后带内应保持离座")
         pose._pose_landmarks = mk(0.95)  # 真回座
         self.assertNotIn("away", self._tick(det, clock, 0.2), "可见度恢复应回座")
         pose._pose_landmarks = mk(0.1)   # 再次离座需重新计时
-        self.assertNotIn("away", self._tick(det, clock, 1.0), "回座后再离座需重新计时")
-        self.assertIn("away", self._tick(det, clock, 0.8))
+        self.assertNotIn("away", self._tick(det, clock, 2.0), "回座后再离座需重新计满 3 秒")
+        self.assertIn("away", self._tick(det, clock, 1.2))
 
     def test_high_visibility_never_away(self):
         clock = FakeClock()
