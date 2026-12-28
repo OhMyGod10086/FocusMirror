@@ -3,7 +3,7 @@
 与仓库 A/C 线联调要点：
 1. 采集和推理单独开一个后台线程跑，不看视频画面时 SSE 也能照常推；
 2. 连续读取失败达到阈值（默认 30 帧）自动 release 并重开摄像头，无摄像头/无 OpenCV 自动降级占位图；
-3. 暂时记一下刚发生的眨眼/低头，下一次推 SSE 时只发一次，
+3. 眨眼/低头与写库同源入队，同一秒并发事件逐条推送，
    持续离座（away）每秒持续推送，对齐 C 线 `static/FRONTEND.md`；
 4. 真实摄像头帧上叠加清晰英文 ASCII 状态与 EAR（避免 OpenCV putText 中文乱码），不改动 A 线源码。
 """
@@ -64,10 +64,7 @@ class VideoStreamService:
         self._actual_fps: float = 0.0
         self._last_loop_mono: float | None = None
 
-        # 暂时记一下刚发生的眨眼/低头，以及上一次的会话 ID（换新会话时清空评分记录）
-        self._latch_lock = threading.Lock()
-        self._latched_event: str | None = None
-        self._last_sse_continuous_state: str | None = None
+        # 离散事件统一由 AppState 的待发队列驱动，与写库事件同源同序
         self._last_seen_session_id: int | None = None
 
         self._cap: Any = None
@@ -371,27 +368,12 @@ class VideoStreamService:
     # 事件去重与主循环
     # ------------------------------------------------------------------
     def _record_sse_edge(self, event: str | None) -> None:
-        """blink 和 head_down 只记刚开始那一次，免得 C 线按秒重复计数。"""
-        with self._latch_lock:
-            if event == "blink":
-                self._latched_event = "blink"
-                self._last_sse_continuous_state = None
-            elif event == "head_down":
-                if self._last_sse_continuous_state != "head_down":
-                    self._last_sse_continuous_state = "head_down"
-                    if self._latched_event is None:
-                        self._latched_event = "head_down"
-            elif event == "away":
-                self._last_sse_continuous_state = "away"
-                self._latched_event = None
-            else:
-                self._last_sse_continuous_state = None
+        """兼容旧调用方：离散事件统一排入 AppState 队列。"""
+        self._state.enqueue_sse_event(event)
 
     def _consume_latched_event(self) -> str | None:
-        with self._latch_lock:
-            val = self._latched_event
-            self._latched_event = None
-            return val
+        """兼容旧调用方：事件已由 AppState 队列驱动，不再单独锁存。"""
+        return None
 
     def _run_loop(self) -> None:
         frame_interval = 1.0 / float(self._config.target_fps)
@@ -415,14 +397,10 @@ class VideoStreamService:
                 cur_sid = self._state.snapshot().session_id
                 if cur_sid is not None and cur_sid != self._last_seen_session_id:
                     self._analyzer.reset()
-                    with self._latch_lock:
-                        self._latched_event = None
-                        self._last_sse_continuous_state = None
                 self._last_seen_session_id = cur_sid
 
                 ctx = self._state.get_algorithm_context()
                 result = self._analyzer.analyze(frame, ctx)
-                self._record_sse_edge(result.event)
                 db_event = self._state.apply_analysis_result(
                     focus_score=result.focus_score,
                     event=result.event,
