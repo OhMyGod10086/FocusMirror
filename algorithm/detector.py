@@ -139,21 +139,48 @@ def _unwrap_pose(body):
 
 
 def _pose_head_drop_ratio(body):
-    """低头几何量：(鼻尖y - 双耳中点y) / 耳距。
+    """旧低头几何量：(鼻尖y - 双耳中点y) / 耳距。**已降级为诊断/兼容函数**。
 
-    低头时鼻尖相对双耳下沉，比值增大；除以耳距消除\"离摄像头远近\"的影响。
-    实测正常坐姿≈0.35、低头≈0.80，与人在画面里的绝对位置无关。
-    关键点不足或耳距过小返回 None。
+    12/28 标定显示它虽 AUC=1.000，但正常/低头两类的分位间隙只有 0.08
+    （正常 q95 0.372 / 低头 q05 0.425），且耳距做分母会被转头/侧身放大
+    （实测正常坐姿冲到 0.996）。触发判定已改用下面的
+    `_pose_nose_shoulder_ratio`（肩宽归一化，效应量 8.51、间隙 0.236）。
+    保留本函数供实验报告对比与既有测试使用。
     """
     body = _unwrap_pose(body)
     if not body or len(body) <= max(POSE_NOSE, POSE_EAR_L, POSE_EAR_R):
         return None
     nose, ear_l, ear_r = body[POSE_NOSE], body[POSE_EAR_L], body[POSE_EAR_R]
     ear_span = abs(getattr(ear_l, "x", 0.0) - getattr(ear_r, "x", 0.0))
-    if ear_span < 1e-6:
+    if ear_span < config.HEAD_DROP_EAR_SPAN_MIN:
         return None
     ear_mid_y = (getattr(ear_l, "y", 0.0) + getattr(ear_r, "y", 0.0)) / 2.0
     return (getattr(nose, "y", 0.0) - ear_mid_y) / ear_span
+
+
+# 肩部关键点：11 左肩 / 12 右肩；与 TORSO_INDICES 一致。
+POSE_SHOULDER_L, POSE_SHOULDER_R = 11, 12
+
+
+def _pose_nose_shoulder_ratio(body):
+    """低头主判据：肩宽归一化的鼻尖相对肩高度。
+
+    nssh = (nose.y - 肩中点y) / 肩宽，越大代表头越低（数值越接近 0）。
+    用肩宽这个躯干大尺度量做分母，不受头部内部关键点（nose/ear）相对错位、
+    转头 yaw、以及人与摄像头距离的影响；标定 AUC=1.000、效应量 8.51。
+    关键点不足或肩宽过小返回 None，该帧不参与低头判定。
+    """
+    body = _unwrap_pose(body)
+    needed = max(POSE_NOSE, POSE_SHOULDER_L, POSE_SHOULDER_R)
+    if not body or len(body) <= needed:
+        return None
+    nose = body[POSE_NOSE]
+    sh_l, sh_r = body[POSE_SHOULDER_L], body[POSE_SHOULDER_R]
+    sh_span = abs(getattr(sh_l, "x", 0.0) - getattr(sh_r, "x", 0.0))
+    if sh_span < config.HEAD_DROP_SHOULDER_SPAN_MIN:
+        return None
+    sh_mid_y = (getattr(sh_l, "y", 0.0) + getattr(sh_r, "y", 0.0)) / 2.0
+    return (getattr(nose, "y", 0.0) - sh_mid_y) / sh_span
 
 
 # 躯干关键点：11/12 肩、23/24 髋。只取身体主体判断可见度，
@@ -239,14 +266,19 @@ class FrameDetector:
         # 基线失配，正常坐姿会被持续误判为低头（实测曾一会话误记 43 次）。
         self._pitch_baseline = None
         self._pitch_baseline_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
-        # 姿态降级基线：低头时脸朝下会跟丢，用姿态关键点的低头几何量兜底。
+        # 低头基线（nssh：肩宽归一化的鼻尖相对肩高度）：
+        # 滚动时间窗中位数，只采"明显不是低头"的帧，防基线被低头污染或越坐越低。
         self._head_drop_baseline = None
-        self._head_drop_samples = deque(maxlen=config.PITCH_BASELINE_FRAMES * 3)
+        self._head_drop_samples = deque(maxlen=int(config.HEAD_DROP_BASELINE_WINDOW_SEC * 15))
+        # nssh 时间窗中值平滑：存 (t, value)，按 HEAD_DROP_SMOOTH_SEC 剪枝，
+        # 与标定的 7 中值（6fps≈1.17s）按真实时间对齐，不写死帧数。
+        self._nose_sh_samples = deque()
         # 低头状态锁存：一次低头只上报一次 event。
         # 用户实测低头一次却记 3 次（间隔 4~6 秒）——姿态 ratio 在阈值附近抖动，
         # event 在 head_down/None 间跳变，下游去重状态被 None 重置后重复计数。
         self._head_down_latched = False   # 当前是否处于"已确认低头"状态（带滞后）
         self._head_down_reported = False  # 本次低头是否已上报过（抬头后才解锁）
+        self._head_drop_enter_since = None  # 连续超门槛的起始时刻（短时尖峰不计）
 
     def set_reading_mode(self, enabled):
         self.reading_mode = enabled
@@ -259,28 +291,47 @@ class FrameDetector:
         self._pitch_baseline = None
         self._pitch_baseline_samples = []
         self._head_drop_baseline = None
-        self._head_drop_samples = []
+        self._head_drop_samples.clear()
+        self._nose_sh_samples.clear()
         self._head_down_latched = False
         self._head_down_reported = False
+        self._head_drop_enter_since = None
         self._away_since = None
         self._away_latched = False
 
-    def _update_head_drop_baseline(self, ratio):
-        """姿态低头几何量的个人基线，滚动自适应（不再一次锁死）。
+    def _smooth_nose_shoulder(self, value, now):
+        """nssh 的时间窗中值平滑，对齐标定用的 7 帧中值（按秒而非按帧）。
 
-        只用"明显不是低头"的帧更新基线，避免低头时把基线拉高。门槛随个人
-        基线走（baseline + HEAD_DROP_BASELINE_OFFSET）；基线尚未建立时用
-        HEAD_DROP_ABS_MIN 作临时上限，防止开局低头污染基线。下四分位抗抖动。
-        样本未满返回 None（此时不做姿态低头判定）。
+        标定数据 6fps 下 7 帧≈1.17s；线上 15fps 若也用 7 帧只有 0.47s，
+        抗尖峰能力会差一倍，所以这里用 HEAD_DROP_SMOOTH_SEC 的真实时间窗。
+        关键点缺失帧不写入窗口（旧样本最多再保留 1 秒），不打断连续姿态。
         """
-        if ratio is None:
+        if value is None:
+            return None
+        self._nose_sh_samples.append((now, value))
+        while (self._nose_sh_samples
+               and now - self._nose_sh_samples[0][0] > config.HEAD_DROP_SMOOTH_SEC):
+            self._nose_sh_samples.popleft()
+        vals = [v for _, v in self._nose_sh_samples]
+        return _quantile(vals, 0.5) if vals else None
+
+    def _update_head_drop_baseline(self, value):
+        """nssh 个人基线：滚动时间窗中位数（标定 normal1 平滑中位 −0.503）。
+
+        只纳入「明显不是低头」的帧（value < 当前门槛），避免低头把基线拉高；
+        用中位数而非下四分位、窗口 30 秒，防止基线越坐越低把门槛一起拖下来
+        （旧 ratio_ear 基线曾从 0.481 滚到 0.267，门槛随之降到 0.487 而误报）。
+        样本未满 PITCH_BASELINE_FRAMES 返回 None，此时不做低头判定。
+        """
+        if value is None:
             return self._head_drop_baseline
-        sample_floor = (self._head_drop_baseline + config.HEAD_DROP_BASELINE_OFFSET
-                        if self._head_drop_baseline is not None else config.HEAD_DROP_ABS_MIN)
-        if ratio < sample_floor:
-            self._head_drop_samples.append(ratio)
+        floor = (self._head_drop_baseline + config.HEAD_DROP_BASELINE_OFFSET
+                 if self._head_drop_baseline is not None else config.HEAD_DROP_BOOTSTRAP_FLOOR)
+        if value < floor:
+            self._head_drop_samples.append(value)
         if len(self._head_drop_samples) >= config.PITCH_BASELINE_FRAMES:
-            self._head_drop_baseline = _quantile(self._head_drop_samples, config.HEAD_DROP_BASELINE_QUANTILE)
+            self._head_drop_baseline = _quantile(self._head_drop_samples,
+                                                 config.HEAD_DROP_BASELINE_QUANTILE)
         return self._head_drop_baseline
 
     def _update_pitch_baseline(self, pitch):
@@ -407,14 +458,12 @@ class FrameDetector:
             self._eye_closed_frames = 0
             self._ear_window.clear()
 
-        # ---- 低头判定（唯一判据：姿态几何 ratio；人脸 pitch 降级为仅显示）----
-        # 根因：pitch 通道只有"相对基线下降 20°"一个条件、无绝对守门，
-        # 而真实坐姿 pitch 自然波动就有 25°（实测 -21~-46°），头随便动一下就凑够
-        # 20° → 触发；event 在 None/head_down 间高频抖动，去重失效，一会话误记 43 次
-        # （数据库那 43 条 head_down 的 value 全是 -21~-46° 的 pitch，铁证）。
-        # 姿态 ratio=(鼻尖y-双耳中点y)/耳距 与画面绝对位置、摄像头高低无关，
-        # 正常坐姿 0.35~0.47、低头 0.80，分离度极高，且已有绝对下限守门，
-        # 因此低头判定只认姿态通道；脸跟丢时姿态点仍可见，天然覆盖原 pitch 兜底场景。
+        # ---- 低头判定（唯一判据：nssh 肩宽归一化鼻尖高度；pitch 仅显示）----
+        # 12/28 标定（831 帧带标签）选出的主判据：nssh AUC 1.000、效应量 8.51，
+        # 正常 q95 −0.446 / 低头 q05 −0.210，间隙 0.236；旧 ratio_ear 间隙仅 0.08
+        # 且以耳距为分母会被转头放大（正常坐姿实测冲到 0.996），故降级为诊断。
+        # pitch 的 AUC 只有 0.764、正常段 abs_yaw 中位 174°（solvePnP 翻面异常），
+        # 继续只算不触发；脸跟丢时姿态点仍可见，天然覆盖原 pitch 兜底场景。
         if not self.reading_mode:
             head_down = False
 
@@ -426,26 +475,36 @@ class FrameDetector:
                     self._pitch_window.append(pitch)
                     self._update_pitch_baseline(pitch)  # 保留基线供实验报告/调试观察
 
-            # 通道 B：姿态几何 —— 唯一低头判据，带滞后锁存（施密特触发器）
-            # 门槛相对个人基线自适应（兼容不同摄像头高度/俯仰角）：
-            #   进入低头：ratio > baseline + 0.20 且 ratio - baseline > 阈值
-            #   退出低头：ratio < baseline + 0.20 - 0.06 才算真正抬头
-            # 中间滞后带不反复进出，杜绝一次低头记多次；绝对下限不再写死，
-            # 只用于开局基线采样过滤。
+            # 通道 B：nssh —— 唯一低头判据，时间窗中值平滑 + 自适应基线 + 滞后锁存
+            # 标定参数扫描（21 组）选出的组合：门槛 基线+0.22、退出滞后 0.06、
+            # 连续确认 1.0 秒、上报时长 2.0 秒；正常段 0 误报、低头段各记 1 次、
+            # 60 秒自然帧（含短时浅低头）0 事件。短时浅低头会短暂越门槛，
+            # 但撑不过「1 秒确认 + 2 秒上报」，这正是用户要的边界。
+            # 不写死绝对下限，否则换人/换摄像头后真低头会全记 0。
             if body:
-                ratio = _pose_head_drop_ratio(body)
-                drop_baseline = self._update_head_drop_baseline(ratio)
-                if ratio is not None and drop_baseline is not None:
+                nssh = self._smooth_nose_shoulder(_pose_nose_shoulder_ratio(body), now)
+                drop_baseline = self._update_head_drop_baseline(nssh)
+                if nssh is not None and drop_baseline is not None:
                     enter_floor = drop_baseline + config.HEAD_DROP_BASELINE_OFFSET
                     exit_floor = enter_floor - config.HEAD_DROP_EXIT_OFFSET
-                    enter_down = (ratio > enter_floor
-                                  and (ratio - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD)
-                    if enter_down:
-                        self._head_down_latched = True
-                    elif ratio < exit_floor:
-                        self._head_down_latched = False  # 真正抬头才解锁
+                    over_floor = (nssh > enter_floor
+                                  and (nssh - drop_baseline) > config.HEAD_DROP_RATIO_THRESHOLD)
+                    if over_floor:
+                        if self._head_drop_enter_since is None:
+                            self._head_drop_enter_since = now
+                        if now - self._head_drop_enter_since >= config.HEAD_DROP_ENTER_CONFIRM_SEC:
+                            self._head_down_latched = True
+                    else:
+                        self._head_drop_enter_since = None
+                        if nssh < exit_floor:
+                            self._head_down_latched = False  # 真正抬头才解锁
+                else:
+                    # nssh 不可靠（肩宽过小/关键点缺失）或基线未建立：不沿用旧低头态
+                    self._head_drop_enter_since = None
+                    self._head_down_latched = False
             else:
                 # 姿态整段丢失（离座）时解锁，避免回来后沿用旧低头态
+                self._head_drop_enter_since = None
                 self._head_down_latched = False
 
             head_down = self._head_down_latched
@@ -453,7 +512,10 @@ class FrameDetector:
             # 计时：确认低头满 HEAD_DOWN_SEC 秒才上报，且同一次低头只上报一次
             if head_down:
                 if self._head_down_since is None:
-                    self._head_down_since = now
+                    # 从「开始连续超门槛」计时，确认期算在低头时长里，
+                    # 保持「低头持续 HEAD_DOWN_SEC 秒才上报」的对外语义不变。
+                    self._head_down_since = (self._head_drop_enter_since
+                                             if self._head_drop_enter_since is not None else now)
                 if (now - self._head_down_since >= config.HEAD_DOWN_SEC
                         and not self._head_down_reported):
                     if result["event"] is None:
@@ -474,6 +536,8 @@ class FrameDetector:
         self._pitch_window.clear()
         self._head_down_latched = False
         self._head_down_reported = False
+        self._head_drop_enter_since = None
+        self._nose_sh_samples.clear()
 
 
 def draw_overlay(frame, result, landmarks=None):

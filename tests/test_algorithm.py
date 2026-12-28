@@ -195,7 +195,7 @@ class TestTimeBasedJudgement(unittest.TestCase):
         # 低头：ratio 升到 0.80（相对基线 +0.45，且 >绝对下限 0.58）
         first = self._tick_pose(det, clock, 0.80, 1.0)
         self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
-        second = self._tick_pose(det, clock, 0.80, 1.2)
+        second = self._tick_pose(det, clock, 0.80, 2.2)
         self.assertIn("head_down", second)
 
     def test_big_pitch_swing_with_normal_pose_is_not_head_down(self):
@@ -426,16 +426,24 @@ class TestEar3DAndCalibration(unittest.TestCase):
         self.assertIsNotNone(det.finish_calibration())
 
 
-def make_pose_landmarks(nose_drop_ratio):
-    """造姿态关键点：耳距固定 0.15，nose 相对耳中点的下沉量由 ratio 决定。
+def make_pose_landmarks(nose_drop_ratio, ear_span=0.15, shoulder_span=0.15):
+    """造姿态关键点：同时驱动「旧 ratio_ear」与「新 nssh」两套低头几何量。
 
-    其余点 visibility=1（在座），长度覆盖到 24（_pose_visibility 读 23/24）。
+    - 旧 ratio_ear = (鼻尖y - 双耳中点y) / 耳距 = nose_drop_ratio（兼容既有断言）
+    - 新 nssh     = (鼻尖y - 肩中点y) / 肩宽 = nose_drop_ratio - 0.85
+
+    标定实测正常坐姿 nssh≈−0.50（对应 ratio 0.35）、明显低头≈−0.07（对应 0.80）、
+    短时浅低头≈−0.27（对应 0.55），此线性映射与标定数据吻合；两套量纲下
+    「基线 + 0.22」的门槛等价，既有测试的相对大小关系全部保持不变。
+    调小 ear_span 模拟侧头/转身的耳距虚高；调小 shoulder_span 测肩宽可靠性守门。
     """
     body = [FakeLM(0.5, 0.5, visibility=1.0) for _ in range(25)]
     ear_mid_y = 0.5
-    ear_span = 0.15
-    body[7] = FakeLM(0.5 - ear_span / 2, ear_mid_y, visibility=1.0)   # 左耳
-    body[8] = FakeLM(0.5 + ear_span / 2, ear_mid_y, visibility=1.0)   # 右耳
+    shoulder_mid_y = ear_mid_y + 0.85 * shoulder_span
+    body[7] = FakeLM(0.5 - ear_span / 2, ear_mid_y, visibility=1.0)    # 左耳
+    body[8] = FakeLM(0.5 + ear_span / 2, ear_mid_y, visibility=1.0)    # 右耳
+    body[11] = FakeLM(0.5 - shoulder_span / 2, shoulder_mid_y, visibility=1.0)  # 左肩
+    body[12] = FakeLM(0.5 + shoulder_span / 2, shoulder_mid_y, visibility=1.0)  # 右肩
     body[0] = FakeLM(0.5, ear_mid_y + ear_span * nose_drop_ratio, visibility=1.0)  # 鼻
     return body
 
@@ -470,7 +478,7 @@ class TestHeadDownPoseFallback(unittest.TestCase):
         with patch("algorithm.detector._head_pitch", return_value=None):
             first = self._tick(det, make_pose_landmarks(0.80), 1.0)
             self.assertNotIn("head_down", first, "低头不满 2 秒不触发")
-            second = self._tick(det, make_pose_landmarks(0.80), 1.2)
+            second = self._tick(det, make_pose_landmarks(0.80), 2.2)
             self.assertIn("head_down", second, "脸丢了也必须靠姿态通道触发低头")
 
     def test_normal_posture_no_false_head_down(self):
@@ -497,8 +505,8 @@ class TestHeadDownPoseFallback(unittest.TestCase):
         """
         det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
         self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)  # 建基线
-        # 低头 2.2 秒 → 应触发且只触发一次
-        down1 = self._tick(det, make_pose_landmarks(0.80), 2.2)
+        # 低头 3.2 秒 → 应触发且只触发一次（1 秒中值平滑约 0.5s 延迟 + 1 秒确认 + 2 秒上报）
+        down1 = self._tick(det, make_pose_landmarks(0.80), 3.2)
         self.assertEqual(down1.count("head_down"), 1, "一次低头应只上报一次")
         # 保持低头，ratio 在滞后带 0.55 抖动 3 秒（未真正抬头）→ 不能再报
         jitter = self._tick(det, make_pose_landmarks(0.55), 3.0)
@@ -509,7 +517,7 @@ class TestHeadDownPoseFallback(unittest.TestCase):
         # 真正抬头（0.35 < 退出下限）→ 解锁
         self._tick(det, make_pose_landmarks(0.35), 0.5)
         # 再次低头 → 应能重新上报一次
-        down2 = self._tick(det, make_pose_landmarks(0.80), 2.2)
+        down2 = self._tick(det, make_pose_landmarks(0.80), 3.2)
         self.assertEqual(down2.count("head_down"), 1, "抬头后再次低头应重新上报一次")
 
     def test_pose_ratio_helper(self):
@@ -527,7 +535,8 @@ class TestHeadDownFalsePositive(unittest.TestCase):
     1) 基线采一次就锁死，换坐姿/换时间点后失配；
     2) 只看相对基线，没有绝对下限，正常波动也能超阈。
 
-    修法：基线滚动自适应 + 相对个人基线门槛（baseline + HEAD_DROP_BASELINE_OFFSET）。
+    修法：基线滚动自适应 + 相对个人基线门槛（baseline + HEAD_DROP_BASELINE_OFFSET）
+    + 耳距可靠性下限 + 连续超门槛确认，挡住正常坐姿上沿与关键点尖峰。
     """
 
     def setUp(self):
@@ -565,17 +574,55 @@ class TestHeadDownFalsePositive(unittest.TestCase):
         self.assertNotIn("head_down", events, "基线跟上后不该再误判")
 
     def test_adaptive_floor_blocks_false_positive(self):
-        """门槛随个人基线走：正常波动（< baseline+0.20）不误判，真低头能触发。"""
+        """门槛随个人基线走：正常波动（< baseline+0.22）不误判，真低头能触发。"""
         det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
-        det._head_drop_baseline = 0.20
-        det._head_drop_samples.extend([0.20] * config.PITCH_BASELINE_FRAMES)
-        # ratio=0.35 相对基线 +0.15 < +0.20，仍是正常波动
+        # 手工置个人基线为 nssh=-0.50（对应标定正常坐姿 ratio 0.35）
+        det._head_drop_baseline = -0.50
+        det._head_drop_samples.extend([-0.50] * config.PITCH_BASELINE_FRAMES)
+        # nssh=-0.50 相对基线 +0 < +0.22，仍是正常波动
         events = self._tick(det, make_pose_landmarks(0.35), 3.0)
         self.assertNotIn("head_down", events, "未过自适应门槛，必须守门")
-        # 真低头 ratio=0.50（相对基线 +0.30 > +0.20）仍能触发
+        # 真低头 ratio=0.60（nssh=-0.25，相对基线 +0.25 > +0.22）仍能触发
         with patch("algorithm.detector._head_pitch", return_value=None):
-            events = self._tick(det, make_pose_landmarks(0.50), 3.0)
+            events = self._tick(det, make_pose_landmarks(0.60), 3.2)
         self.assertIn("head_down", events, "真低头必须仍能触发")
+
+    def test_normal_posture_upper_bound_never_triggers(self):
+        """本次误报复现：基线 0.354 时旧门槛 0.554，正常坐姿上沿已到 0.527。
+
+        用户实测「根本没低头却记低头」，MJPEG 实测正常坐姿 ratio 在 0.33~0.53
+        之间随坐姿漂移，且 pitch 同时大幅波动（-20~-29°）也不该参与低头触发。
+        """
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        events = []
+        with patch("algorithm.detector._head_pitch", return_value=-28.0):
+            for ratio in (0.50, 0.53, 0.51, 0.527, 0.49, 0.52):
+                events += self._tick(det, make_pose_landmarks(ratio), 1.0)
+        self.assertNotIn("head_down", events, "正常坐姿上沿持续 6 秒也不该判低头")
+
+    def test_short_ratio_spike_is_not_head_down(self):
+        """连续确认守门：不足 HEAD_DROP_ENTER_CONFIRM_SEC 的尖峰不算低头。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        events = self._tick(det, make_pose_landmarks(0.70),
+                            config.HEAD_DROP_ENTER_CONFIRM_SEC * 0.6)
+        events += self._tick(det, make_pose_landmarks(0.35), 3.0)
+        self.assertNotIn("head_down", events, "短时尖峰必须被连续确认挡掉")
+        # 持续真低头仍能触发，确认期算在 2 秒时长里
+        with patch("algorithm.detector._head_pitch", return_value=None):
+            real = self._tick(det, make_pose_landmarks(0.80), 3.2)
+        self.assertIn("head_down", real, "连续确认不能误伤真低头")
+
+    def test_narrow_ear_span_never_inflates_ratio(self):
+        """耳距过小（侧头/转身）时比值不可靠，直接不参与低头判定。"""
+        from algorithm.detector import _pose_head_drop_ratio
+
+        narrow = make_pose_landmarks(0.80, ear_span=0.05)
+        self.assertIsNone(_pose_head_drop_ratio(narrow), "耳距过小应返回 None")
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        events = self._tick(det, narrow, 4.0)
+        self.assertNotIn("head_down", events, "耳距虚高不能被当成低头")
 
     def test_low_camera_angle_head_down_triggers(self):
         """回归：换人/换摄像头角度后个人基线偏低（0.30），低头 ratio=0.54 也应触发。
@@ -587,10 +634,58 @@ class TestHeadDownFalsePositive(unittest.TestCase):
         self._tick(det, make_pose_landmarks(0.30), config.PITCH_BASELINE_FRAMES / 15.0)
         wobble = []
         for ratio in (0.32, 0.35, 0.34, 0.36, 0.33, 0.31):
-            wobble += self._tick(det, make_pose_landmarks(ratio), 0.5)
+            wobble += self._tick(det, make_pose_landmarks(ratio), 0.2)
         self.assertNotIn("head_down", wobble, "低基线正常坐姿波动不该误判")
-        down = self._tick(det, make_pose_landmarks(0.54), 2.2)
+        down = self._tick(det, make_pose_landmarks(0.54), 3.2)
         self.assertEqual(down.count("head_down"), 1, "低基线用户的真实低头必须触发且只报一次")
+
+    def test_nssh_helper_matches_calibration(self):
+        """新主判据的量纲与 12/28 标定一致：正常 −0.50、明显低头 −0.05。"""
+        from algorithm.detector import _pose_nose_shoulder_ratio
+
+        self.assertAlmostEqual(_pose_nose_shoulder_ratio(make_pose_landmarks(0.35)),
+                               -0.50, places=3)
+        self.assertAlmostEqual(_pose_nose_shoulder_ratio(make_pose_landmarks(0.80)),
+                               -0.05, places=3)
+        self.assertIsNone(_pose_nose_shoulder_ratio([]), "关键点不足应返回 None")
+
+    def test_narrow_shoulder_span_never_inflates_nssh(self):
+        """肩宽过小（关键点错位/侧身）时该帧不可靠，不参与低头判定。"""
+        from algorithm.detector import _pose_nose_shoulder_ratio
+
+        narrow = make_pose_landmarks(0.80, shoulder_span=0.05)
+        self.assertIsNone(_pose_nose_shoulder_ratio(narrow), "肩宽过小应返回 None")
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        events = self._tick(det, narrow, 4.0)
+        self.assertNotIn("head_down", events, "肩宽不可靠帧不能被当成低头")
+
+    def test_short_shallow_head_down_not_reported_but_real_one_is(self):
+        """核心回归：60 秒自然帧里那种短时浅低头不记事件，真低头仍检出。
+
+        标定参数扫描结论：浅低头会短暂越过门槛（最长连续 1.44s），
+        但撑不过「1 秒确认 + 2 秒上报」；明显持续低头则必须记且只记一次。
+        """
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        # nssh=-0.25 越过门槛 -0.28，但只持续 1.4 秒
+        shallow = self._tick(det, make_pose_landmarks(0.60), 1.4)
+        self.assertNotIn("head_down", shallow, "短时浅低头不该记事件")
+        self._tick(det, make_pose_landmarks(0.35), 3.0)  # 坐直
+        with patch("algorithm.detector._head_pitch", return_value=None):
+            real = self._tick(det, make_pose_landmarks(0.80), 3.2)
+        self.assertEqual(real.count("head_down"), 1, "真低头仍须检出且只报一次")
+
+    def test_baseline_does_not_drift_down_while_sitting(self):
+        """旧 bug 根因：基线越坐越低会把门槛一起拖下来造成误报。"""
+        det = FrameDetector(FakeLandmarker(None), FakeLandmarker(), clock=self.clock)
+        self._tick(det, make_pose_landmarks(0.35), config.PITCH_BASELINE_FRAMES / 15.0)
+        base = det._head_drop_baseline
+        events = []
+        for ratio in (0.30, 0.32, 0.28, 0.34, 0.31):
+            events += self._tick(det, make_pose_landmarks(ratio), 2.0)
+        self.assertNotIn("head_down", events, "正常坐姿持续 10 秒不该误判")
+        self.assertGreaterEqual(det._head_drop_baseline, base - 0.05,
+                                "中位数 + 30 秒窗口应挡住基线持续下移")
 
 
 if __name__ == "__main__":
