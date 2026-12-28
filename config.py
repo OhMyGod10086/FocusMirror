@@ -24,15 +24,25 @@ EAR_BLINK_COOLDOWN_SEC = 0.35 # 两次眨眼最小间隔，挡掉单帧抖动被
 PITCH_THRESHOLD_DEG = 20.0    # 相对"正常坐姿基线"低头超过此角度视为低头（不是绝对角度）
 PITCH_BASELINE_FRAMES = 30    # 取前 N 帧 pitch 作为个人基线（约 2 秒，适配摄像头装高装低）
 PITCH_BASELINE_QUANTILE = 0.75 # 基线上四分位（偏抬头），抗开局低头污染
-# 姿态低头通道：低头时脸朝下，FaceLandmarker 常跟丢（pitch=None），但姿态关键点仍稳定可见。
-# 用 (鼻尖y - 双耳中点y)/耳距 作低头指标；此值受摄像头高度/俯仰角影响，换人后绝对值会整体偏移，
-# 因此门槛改为「个人基线 + 自适应偏移」，不再写死绝对下限（旧 0.58 按单人标定，换人后低头记 0 次）。
-HEAD_DROP_BASELINE_OFFSET = 0.20  # 进入低头门槛 = 个人基线 + 此值（正常坐姿波动约 0.06，不会误触）
+# 低头通道：用「肩宽归一化的鼻尖相对肩高度」nssh = (鼻尖y - 肩中点y) / 肩宽。
+# 12/28 带标签标定（4 段 × 20 秒、831 特征帧）测得的分离度：
+#   nssh          AUC 1.000  效应量 8.51  正常 q95 -0.446 / 低头 q05 -0.210（间隙 0.236）
+#   head_sh       AUC 1.000  效应量 6.51
+#   ratio_ear(旧) AUC 1.000  效应量 4.84  正常 q95 0.372 / 低头 q05 0.425（间隙仅 0.08）
+#   pitch         AUC 0.764（不可用）；正常段 abs_yaw 中位 174° 坐实 solvePnP 翻面异常
+# 旧判据 (鼻尖y-双耳中点y)/耳距 以耳距为分母，转头/侧身时耳距变小会把比值放大成
+# 假低头（实测正常坐姿冲到 0.996）；换成肩宽这个躯干大尺度量后不受头部内部点影响。
+# 门槛仍走「个人基线 + 偏移」，绝不写死绝对下限（旧 0.58 曾导致换人后低头全记 0）。
+HEAD_DROP_BASELINE_OFFSET = 0.22  # 进入低头门槛 = 个人基线 + 此值（参数扫描 21 组中两侧余量最均衡）
 HEAD_DROP_EXIT_OFFSET = 0.06      # 退出滞后 = 进入门槛 - 此值（中间滞后带防抖动重复上报）
-HEAD_DROP_ABS_MIN = 0.58          # 仅用于开局基线采样过滤：基线未建立时 ratio>=此值不计入基线样本
-HEAD_DROP_EXIT_MIN = 0.52         # 兼容旧常量保留，实际判定已改用相对基线的退出门槛
-HEAD_DROP_RATIO_THRESHOLD = 0.15  # 相对基线增大超过此值（被 +0.20 覆盖，保留语义便于调参）
-HEAD_DROP_BASELINE_QUANTILE = 0.25 # 基线下四分位（偏抬头），抗开局低头污染
+HEAD_DROP_SMOOTH_SEC = 1.0        # 时间窗中值平滑；标定用 7 帧 @6fps ≈ 1.17s，线上按秒对齐
+HEAD_DROP_ENTER_CONFIRM_SEC = 1.0 # 连续超门槛这么久才锁存（0.4→1.0，挡短时浅低头）
+HEAD_DROP_BASELINE_QUANTILE = 0.5 # 基线取中位数（标定 normal1 平滑中位 -0.503）
+HEAD_DROP_BASELINE_WINDOW_SEC = 30.0 # 基线滚动时间窗，防基线越坐越低把门槛拉下来
+HEAD_DROP_SHOULDER_SPAN_MIN = 0.08   # 肩宽过小（关键点错位/侧身）判为不可靠帧
+HEAD_DROP_EAR_SPAN_MIN = 0.10        # 旧 ratio_ear 诊断函数的耳距下限（已不作触发判据）
+HEAD_DROP_BOOTSTRAP_FLOOR = -0.30    # 仅开局基线采样过滤，不参与触发判定
+HEAD_DROP_RATIO_THRESHOLD = 0.15  # 相对基线增幅语义保留（已被 +0.22 覆盖，便于后续调参）
 HEAD_DOWN_SEC = 2.0           # 低头持续秒数（基于真实时间，15fps 下等价于 30 帧而非旧的 20 帧）
 AWAY_CONFIDENCE = 0.5         # 姿态躯干可见度低于此值=疑似离座（仅在人脸跟丢时才用，脸可见一律算在座）
 AWAY_EXIT_CONFIDENCE = 0.65   # 退出滞后：离座后须脸重现或躯干可见度回到此值以上才算回座（防阈值抖动反复进出）
